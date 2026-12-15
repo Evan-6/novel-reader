@@ -1,0 +1,11 @@
+.venv/
+.uv-cache/
+.ruff_cache/
+__pycache__/
+**/raw/*
+!**/raw/.gitkeep
+batches/
+chapters/
+staging/
+.transaction*
+*.tmp

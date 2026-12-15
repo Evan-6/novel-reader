@@ -1,0 +1,16 @@
+# 續讀入口
+
+本目錄是單書工作區範本。燒錄進度前先確認書名、來源、範圍與劇透上限。預設繁體中文。首本書可在此工作區執行，其他書、不同版本或不同閱讀上限使用獨立目錄。操作細節見 [.agents/skills/long-novel-analyzer/SKILL.md](.agents/skills/long-novel-analyzer/SKILL.md)。
+
+1. 在專案根目錄執行 `uv sync --locked`。將原始 TXT 放入 raw/，例如 `uv run scripts/preprocess.py raw/book.txt`。非 UTF-8 可加 `--encoding gb18030`。限讀前 300 章加 `--limit 300`。以 `--ad '已確認的廣告正則'` 排除特定水印行。預設移除獨立網址、PS 行及首章前文字，章標接受第 X 章、回、節及 Markdown 標題。章號一律指輸入順序。核對 state/chapter_anomalies.log、總章數和批次大小。章標特殊、章前序文重要或空章時先調整切章規則。
+2. 無 progress.json 表示尚未匯入。若有 .transaction，先 `uv run scripts/core.py recover` 恢復同一發布。progress.json 是唯一進度依據。依最小未驗收批號續讀，取 state/manifest.json 的 batches 欄位，勿輸出整份 manifest。blocked 需先查明失敗原因並人工修正後再將該批改回 pending。stale 須重新合成。不可並行發布。
+3. 每批驗收與 L2 定稿後核對 Git 差異並提交。首次納入 progress.json、state、index、accepted、腳本、模板、技能與環境設定。raw、chapters、batches、staging 不入版控。保留原檔並另行備份，重跑相同命令可再生閱讀本。分析與索引含劇透及原句，勿自行推送。
+4. 測試用 `uv run --locked python -m unittest discover -s tests`。Windows 沙箱若無法寫預設快取，可先設 `$env:UV_CACHE_DIR = Join-Path $PWD '.uv-cache'`。本專案使用 Python 3.12 以上。執行所有指令時工作目錄為書目根目錄。
+
+## 驗證範圍
+
+執行 `uv run scripts/stages.py status` 可查看下一批參數、已驗收章號與分篇時機，不會輸出小說標題或正文。局部檢索由子代理執行 `uv run scripts/lookup.py range raw/book.txt 1 5`。若要定位原句，使用 `uv run scripts/lookup.py quote raw/book.txt 章號 "閱讀版原句"`。這兩個命令都可加 `--encoding gb18030`，無須先建庫。
+
+引文座標為單一來源檔解碼後的 Unicode 字元，從 0 起算，右端不含。保留 UTF-8 BOM 和 CRLF。程式驗證引文文字、結構與邊界，語境、說話者、補讀完整性及分篇品質由分析者核對。s2t 可能誤轉同形字。相同候選重複出現時請加長。每批 17–25 章優先，短書、尾批或極長章節的例外會記錄。OpenCC 轉換改變長度時停止，避免錯位。JSONL 每筆帶事件章號，調度者應把已確認的次要角色 ID 列在 progress.json 的 appearances.secondary 陣列，供超過 7 KiB 時自動歸檔。缺少分類時保留角色。
+
+連載更新請在新目錄匯入新版本，舊進度保留。不得直接覆蓋已驗收的來源。L2 缺少足夠界內引文時，使用補引文命令，禁止拿鄰篇湊數。

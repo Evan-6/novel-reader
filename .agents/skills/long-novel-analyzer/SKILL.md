@@ -1,0 +1,28 @@
+---
+name: long-novel-analyzer
+description: 分批閱讀超長篇中文小說與網路連載，做區間摘要、人物與伏筆查證、深度分析，或建立可追溯問答知識庫。Use for long novels and L1/L1.5/L2/L3 reading pipelines.
+---
+
+# Long Novel Analyzer v3
+
+本專案技能使用專案根目錄（此檔往上三層）的 scripts/、prompts/ 和 RESUME.md。所有命令皆在書目根目錄用 uv run 執行。先確認來源檔、範圍、劇透上限及語言，預設繁體中文，原句保留來源字形。缺必要資料才詢問。主對話只調度，不直接讀小說章節。任何時候只有一名閱讀子代理在執行，逐批派發，命令與書中內容分離。
+
+## 分流
+- 問劇情直接回答，遵循 prompts/L3.md。局部細讀或指定區間只查所需章節，不啟動全書 L1。未建庫則讓單一子代理按指定區間查原文，使用 scripts/lookup.py 的 range 或 quote。已建庫讓子代理用 `uv run scripts/stages.py search 起章 末章 關鍵字`，空字串讀整段。
+- 有劇透上限時，使用全新無後文上下文的子代理。只提供界內資料，禁讀全量狀態、進度、後文別名與主檔。已建庫用 `uv run scripts/stages.py bounded 起章 末章` 生成 staging/bounded.json。reread 表示需回讀的閉區間。只在已查範圍下結論。
+- 全書深讀才依下列順序執行，不預設篇章表。
+
+## Stage 0
+依 RESUME.md 匯入或恢復。新書複製本專案的 scripts、prompts、RESUME.md、pyproject.toml、uv.lock、.gitignore、.gitattributes 及本技能到獨立目錄，執行 git init 與 uv sync --locked。環境由 uv init 及 uv add opencc-python-reimplemented 建立。原始檔只讀，固定 s2t，禁止 s2twp。核對異常與範圍後提交初始版本。每次發布使用 git add 指定本書的正式輸出與進度，檢查後 git commit，不提交 unrelated 檔案。
+
+## L1
+逐批只派「書目根目錄、prompts/L1_subagent_prompt.md、批號、規範起訖章」。一批結束才派下一批，重抽回到同一代理。要求回報連續讀完及末行，截斷則補讀。只接受三個 staging 候選。調度者獨立執行 `uv run scripts/verify_batch.py 1`，候選引文失敗最多重抽兩次，第三次 blocked。WARNING 必須請原代理釐清，退場、話別、決裂、死亡或託付須補記，僅提及或路過才可確認。通過後重驗發布 `uv run scripts/verify_batch.py 1 --publish`，有確認才附 `--ack E012 E013`。核對正式進度、狀態、索引後提交。次要角色分類與期中歸檔見 RESUME.md。滾動狀態不記日誌，回歸線索按需檢索 index。
+
+## L1.5
+每新增 300–500 章及書末執行 `uv run scripts/stages.py window`。依 prompts/L1_5.md 僅以 window.md 分篇，保留先前 final 列，未定段重判。執行 `uv run scripts/stages.py arcs` 發布分篇表。連載未完保留 provisional，不強行定稿。
+
+## L2
+依序為每個 final 執行 `uv run scripts/stages.py packet 1`。依 prompts/L2.md 僅使用該 packet。跨篇批次禁止直接交付完整切片，由新子代理依 reread 以 search 補讀界內原文。引文不足時代理交付 staging/extra.jsonl，每行含 chapter_id、text、speaker、context、purpose，由調度者執行 `uv run scripts/lookup.py supplement 1` 驗證後重建 packet。檢查每節證據與反證，再執行 `uv run scripts/stages.py finish 1`，複驗引文、清狀態並提交。編號替換為實際篇號。
+
+## L2.5、L3
+按需用已驗收篇章與界內索引撰寫跨篇專題，複核後放 accepted/L3_master/topic_名稱.md。全部定稿後 `uv run scripts/stages.py merge` 並提交，依 prompts/L3.md 問答。證據不足須先檢索再說明限制，不自行補寫。
