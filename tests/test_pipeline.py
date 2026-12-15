@@ -19,10 +19,34 @@ from core import (
     validate_quote,
     write,
 )
-from lookup import segment, supplement
+from lookup import entity, segment, supplement
+from orchestrate import next_action
 from preprocess import groups, prepare
-from stages import MASTER, arcs, bounded, finish, merge, packet, search, window
-from verify_batch import ENTITY, FIELDS, QUOTES, archive, schema, state_ids, verify
+from spotcheck import spotcheck
+from stages import (
+    MASTER,
+    arcs,
+    bounded,
+    dispatch,
+    finish,
+    merge,
+    packet,
+    recap,
+    search,
+    window,
+)
+from verify_batch import (
+    ENTITY,
+    FIELDS,
+    QUOTES,
+    archive,
+    fix_staging,
+    quote_format_errors,
+    same_name_warnings,
+    schema,
+    state_ids,
+    verify,
+)
 
 EMPTY = "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n"
 E = {
@@ -235,6 +259,210 @@ class Pipeline(unittest.TestCase):
             current()
         recover()
         self.assertEqual(rows(ENTITY), [E])
+
+    def test_story_limit_and_dispatch(self):
+        Path("book2").mkdir()
+        with contextlib.chdir("book2"):
+            write(
+                "raw/b.txt",
+                "".join(
+                    f"第{n}章 {'宣傳新書' if n == 2 else f'標題{n}'}\n"
+                    + ("" if n == 2 else f"正文{n}。\n")
+                    for n in range(1, 6)
+                ),
+            )
+            prepare("raw/b.txt", exclude_title=["宣傳"], story_limit=3)
+            m = load("state/manifest.json")
+            self.assertEqual(len(m["chapters"]), 4)
+            self.assertEqual(
+                [c["story"] for c in m["chapters"]], [True, False, True, True]
+            )
+            self.assertIn("非正文", read("state/chapter_anomalies.log"))
+            data = dispatch()
+            self.assertEqual(data["next"]["batch"], 1)
+            self.assertEqual(data["next"]["story_start"], 1)
+            self.assertEqual(data["next"]["story_end"], 3)
+            self.assertEqual(data["next"]["non_story_chapters"], [2])
+            self.assertIn("非正文章節", data["next"]["brief"])
+            with self.assertRaises(ValueError):
+                prepare("raw/b.txt", exclude_title=["宣傳"], story_limit=99)
+
+    def test_quote_format_line_number(self):
+        self.stage(1)
+        path = "staging/L1_batch_001.md"
+        report = read(path).replace("「燈亮了。😀」", "「燈亮了。😀")
+        write(path, report)
+        line = next(n for n, x in enumerate(report.splitlines(), 1) if "燈亮了" in x)
+        self.assertEqual(quote_format_errors(report), [line])
+        with self.assertRaisesRegex(ValueError, f"引文格式錯誤：第 {line} 行"):
+            verify(1)
+
+    def test_same_name_warning(self):
+        self.assertEqual(
+            same_name_warnings([E], [dict(E, id="E002", chapter=2)]), ["E002"]
+        )
+        self.assertEqual(same_name_warnings([E], [dict(E, chapter=2)]), [])
+        self.stage(1)
+        verify(1, True)
+        self.stage(2)
+        write(
+            "staging/index_delta.jsonl",
+            lines(
+                [
+                    dict(E, id="E002", chapter=34, aliases=[]),
+                    dict(F, chapter=34, status="已解"),
+                ]
+            ),
+        )
+        warnings = verify(2)
+        self.assertIn("E002", warnings)
+        with self.assertRaises(ValueError):
+            verify(2, True, ["E001"])
+        verify(2, True, warnings)
+
+    def test_fix_mechanical_errors(self):
+        self.stage(1)
+        verify(1, True)
+        self.stage(2)
+        write(
+            "staging/rolling_state.next.md",
+            EMPTY.replace("# Threads", "- E001 方明入城\n# Threads\n- F001 [已解] 燈"),
+        )
+        write(
+            "staging/index_delta.jsonl",
+            lines(
+                [
+                    dict(
+                        E,
+                        chapter=34,
+                        category="item",
+                        name="漂移名",
+                        aliases=["漂移別名"],
+                    ),
+                    {
+                        "record_type": "entity",
+                        "id": "E002",
+                        "name": "新物",
+                        "aliases": [],
+                        "category": "item",
+                        "status": "active",
+                        "chapter": 34,
+                        "note": "出現",
+                    },
+                    {
+                        "record_type": "foreshadowing",
+                        "id": "F002",
+                        "title": "新線",
+                        "status": "未解",
+                        "chapter": 33,
+                        "related_entities": ["E002"],
+                        "note": "關聯",
+                    },
+                ]
+            ),
+        )
+        fixes = fix_staging(2)
+        self.assertEqual(len(fixes), 3)
+        delta = rows("staging/index_delta.jsonl")
+        by_id = {x["id"]: x for x in delta}
+        self.assertEqual(by_id["E001"]["category"], "character")
+        self.assertEqual(by_id["E001"]["name"], "方明")
+        self.assertEqual(by_id["E001"]["aliases"], ["小方", "阿明"])
+        self.assertEqual(by_id["E002"]["chapter"], 33)
+        self.assertEqual(by_id["F001"]["status"], "已解")
+        self.assertEqual(by_id["F001"]["title"], "燈")
+        self.assertEqual(verify(2, fix=True), [])
+
+    def test_lookup_entity(self):
+        self.stage(1)
+        verify(1, True)
+        found = entity("小方")
+        self.assertTrue(found["found"])
+        hit = found["entities"][0]
+        self.assertEqual(hit["id"], "E001")
+        self.assertEqual(hit["first_chapter"], 1)
+        self.assertIn("阿明", hit["aliases"])
+        self.assertEqual(hit["canonical"]["name"], "方明")
+        missing = entity("方")
+        self.assertFalse(missing["found"])
+        self.assertIn("方明", missing["candidates"])
+
+    def test_dispatch_active_entities_and_recap(self):
+        self.stage(1)
+        verify(1, True)
+        data = dispatch()
+        active = data["next"]["active_entities"]
+        self.assertEqual([x["id"] for x in active], ["E001"])
+        self.assertEqual(active[0]["name"], "方明")
+        self.assertEqual(active[0]["category"], "character")
+        self.assertIn("--selfcheck", data["next"]["verify_command"])
+        text = read("state/recap.md")
+        self.assertIn("## Batch 001", text)
+        self.assertIn("表層劇情骨架", text)
+        Path("state/recap.md").unlink()
+        self.assertEqual(recap(), 1)
+        self.assertIn("## Batch 001", read("state/recap.md"))
+
+    def test_source_report(self):
+        report = load("state/source_report.json")
+        self.assertEqual(report["chapters"], 34)
+        self.assertEqual(report["story_chapters"], 34)
+        self.assertEqual(report["non_story"], [])
+        self.assertTrue(report["duplicates"])
+        self.assertTrue(report["gaps"])
+        self.assertTrue(report["short_chapters"])
+        self.assertTrue(all(x["chars"] < 800 for x in report["short_chapters"]))
+        self.assertGreaterEqual(report["batches"], 1)
+        self.assertIn("batch_exceptions", report)
+        prepare("raw/a.txt")
+        self.assertEqual(load("state/source_report.json"), report)
+
+    def test_orchestrate_states(self):
+        self.assertEqual(next_action()["action"], "L1 read")
+        self.stage(1)
+        self.assertEqual(next_action()["action"], "L1 verify")
+        repair = next_action(failed="類別不符")
+        self.assertEqual(repair["action"], "L1 repair")
+        self.assertIn("類別不符", repair["brief"])
+        self.both()
+        self.assertEqual(next_action()["action"], "L1.5 window")
+        write(
+            "staging/arcs.md",
+            "|標題|\n|---|\n| Arc 01・甲 | Ch. 1 - 16 | 離開 | 入城 | final |\n| Arc 02・乙 | Ch. 17 - 34 | 結局 | 出城 | final |\n",
+        )
+        self.assertEqual(next_action()["action"], "L1.5 arcs")
+        arcs()
+        self.assertEqual(next_action()["action"], "L2 packet")
+        packet(1)
+        self.assertEqual(next_action()["action"], "L2 read")
+        write("staging/arc_01.md", "草稿\n")
+        self.assertEqual(next_action()["action"], "L2 finish")
+
+    def test_spotcheck_reproducible(self):
+        self.both()
+        first = spotcheck(seed=7, count=1)
+        second = spotcheck(seed=7, count=1)
+        self.assertEqual(first, second)
+        self.assertEqual(first["count"], 1)
+        item = first["items"][0]
+        self.assertIn(item["batch"], (1, 2))
+        self.assertIn("表層劇情骨架", item["skeleton"])
+        self.assertTrue(item["chapters"])
+        self.assertTrue(Path("staging/spotcheck_packet.json").exists())
+
+    def test_empty_chapter_auto_non_story(self):
+        Path("book3").mkdir()
+        with contextlib.chdir("book3"):
+            write(
+                "raw/c.txt",
+                "第1章 甲\n正文一。\n第2章 空章\n第3章 乙\n正文三。\n",
+            )
+            prepare("raw/c.txt")
+            m = load("state/manifest.json")
+            self.assertEqual([c["story"] for c in m["chapters"]], [True, False, True])
+            report = load("state/source_report.json")
+            self.assertEqual(report["empty_chapters"][0]["chapter"], 2)
+            self.assertEqual(report["story_chapters"], 2)
 
     def test_groups(self):
         g = groups([2300] * 1000)

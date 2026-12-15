@@ -13,10 +13,10 @@ description: 分批閱讀超長篇中文小說與網路連載，做區間摘要�
 - 全書深讀才依下列順序執行，不預設篇章表。
 
 ## Stage 0
-依 RESUME.md 匯入或恢復。新書複製本專案的 scripts、prompts、RESUME.md、pyproject.toml、uv.lock、.gitignore、.gitattributes 及本技能到獨立目錄，執行 git init 與 uv sync --locked。環境由 uv init 及 uv add opencc-python-reimplemented 建立。原始檔只讀，固定 s2t，禁止 s2twp。核對異常與範圍後提交初始版本。每次發布使用 git add 指定本書的正式輸出與進度，檢查後 git commit，不提交 unrelated 檔案。
+依 RESUME.md 匯入或恢復。新書複製本專案的 scripts、prompts、RESUME.md、pyproject.toml、uv.lock、.gitignore、.gitattributes 及本技能到獨立目錄，執行 git init 與 uv sync --locked。環境由 uv init 及 uv add opencc-python-reimplemented 建立。原始檔只讀，固定 s2t，禁止 s2twp。核對 state/source_report.json 的異常摘要與範圍後提交初始版本。每次發布使用 git add 指定本書的正式輸出與進度，檢查後 git commit，不提交 unrelated 檔案。
 
 ## L1
-逐批只派「書目根目錄、prompts/L1_subagent_prompt.md、批號、規範起訖章」。一批結束才派下一批，重抽回到同一代理。要求回報連續讀完及末行，截斷則補讀。只接受三個 staging 候選。調度者獨立執行 `uv run scripts/verify_batch.py 1`，候選引文失敗最多重抽兩次，第三次 blocked。WARNING 必須請原代理釐清，退場、話別、決裂、死亡或託付須補記，僅提及或路過才可確認。通過後重驗發布 `uv run scripts/verify_batch.py 1 --publish`，有確認才附 `--ack E012 E013`。核對正式進度、狀態、索引後提交。次要角色分類與期中歸檔見 RESUME.md。滾動狀態不記日誌，回歸線索按需檢索 index。
+調度優先用 `uv run scripts/orchestrate.py next` 取得下一個動作、讀寫檔清單、命令與 brief，外部 runner 迴圈執行即可。verify 失敗把錯誤訊息以 `--failed` 傳回，下一步會是修復動作。也可以先執行 `uv run scripts/stages.py next` 取得下一批派發參數與 brief，派發資料含 active_entities 現役實體清單。逐批只派「書目根目錄、prompts/L1_subagent_prompt.md、批號、規範起訖章與派發資料」，brief 內的非正文章節只確認存在，不計入劇情或索引。閱讀子代理固定三輪，第一輪平行讀入，第二輪一次寫完三個 staging 候選，第三輪跑 `uv run scripts/verify_batch.py 1 --selfcheck` 自動修正機械錯誤。實體 ID 優先沿用 active_entities，查不到才用 `uv run scripts/lookup.py entity 名稱`，禁止整份 grep index。一批結束才派下一批，重抽回到同一代理。要求回報連續讀完及末行。調度者獨立驗證，候選引文失敗最多重抽兩次，第三次 blocked。WARNING 必須請原代理釐清，退場、話別、決裂、死亡或託付須補記，僅提及或路過才可確認。通過後發布 `uv run scripts/verify_batch.py 1 --fix --publish`，有確認才附 `--ack E012 E013`。發布會追加 state/recap.md。核對正式進度、狀態、索引後提交。次要角色分類與期中歸檔見 RESUME.md。滾動狀態不記日誌。語意抽查用 `uv run scripts/spotcheck.py --seed 0 --count 3` 產出複核 packet。
 
 ## L1.5
 每新增 300–500 章及書末執行 `uv run scripts/stages.py window`。依 prompts/L1_5.md 僅以 window.md 分篇，保留先前 final 列，未定段重判。執行 `uv run scripts/stages.py arcs` 發布分篇表。連載未完保留 provisional，不強行定稿。

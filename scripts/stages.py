@@ -62,6 +62,128 @@ def status():
     )
 
 
+def dispatch(print_output=True):
+    """印出下一批 L1 的派發參數，調度者不必再從文件拼參數。"""
+    p = current()
+    m = load("state/manifest.json")
+    end = verified(m, p)
+    pending = next(
+        (b for b in m["batches"] if p["L1"][str(b["id"])] != "verified"), None
+    )
+    if pending is None:
+        data = {
+            "next": None,
+            "verified_through": end,
+            "window_due": end > p["window_end"]
+            and (end - p["window_end"] >= 300 or end == len(m["chapters"])),
+        }
+        if print_output:
+            print(dump(data))
+        return data
+    i = pending["id"]
+    story_no = {}
+    count = 0
+    for n, c in enumerate(m["chapters"], 1):
+        if c.get("story", True):
+            count += 1
+            story_no[n] = count
+    span = range(pending["start"], pending["end"] + 1)
+    latest = {x["id"]: x for x in rows(ENTITY)}
+    active_ids = []
+    in_active = False
+    for line in read("state/rolling_state.md").splitlines():
+        if line.startswith("# "):
+            in_active = line == "# Active"
+        elif in_active:
+            hit = re.match(r"- (E\d{3,}) ", line)
+            if hit:
+                active_ids.append(hit[1])
+    active_entities = [
+        {
+            "id": e,
+            "name": latest[e]["name"],
+            "aliases": latest[e]["aliases"],
+            "category": latest[e]["category"],
+            "status": latest[e]["status"],
+        }
+        for e in active_ids
+        if e in latest
+    ]
+    story_span = [story_no[n] for n in span if n in story_no]
+    non_story = [n for n in span if n not in story_no]
+    data = {
+        "next": {
+            "stage": "L1",
+            "batch": i,
+            "status": p["L1"][str(i)],
+            "start": pending["start"],
+            "end": pending["end"],
+            "story_start": story_span[0] if story_span else None,
+            "story_end": story_span[-1] if story_span else None,
+            "non_story_chapters": non_story,
+            "active_entities": active_entities,
+            "spoiler_cap_chapter": pending["end"],
+            "prompt": "prompts/L1_subagent_prompt.md",
+            "read": [
+                "state/rolling_state.md",
+                f"batches/batch_{i:03}.txt",
+            ],
+            "write": [
+                f"staging/L1_batch_{i:03}.md",
+                "staging/rolling_state.next.md",
+                "staging/index_delta.jsonl",
+            ],
+            "verify_command": (
+                f"uv run scripts/verify_batch.py {i} --selfcheck"
+                f" && uv run scripts/verify_batch.py {i}"
+            ),
+            "publish_command": f"uv run scripts/verify_batch.py {i} --fix --publish",
+        }
+    }
+    note = (
+        f"Ch. {'、'.join(str(n) for n in non_story)} 為非正文章節，"
+        "只確認存在，不計入劇情、人物、伏筆或索引。"
+        if non_story
+        else ""
+    )
+    data["next"]["brief"] = (
+        f"你是 L1 閱讀子代理，只做 Batch {i:03}，"
+        f"規範章號 Ch. {pending['start']} - {pending['end']}。{note}"
+        "固定三輪。第一輪平行讀入 prompts/L1_subagent_prompt.md、"
+        "state/rolling_state.md 與 batch 檔四段，offset 1、41、81、121，limit 40。"
+        "實體 ID 優先沿用派發資料 active_entities 的清單，"
+        "查不到才跑 uv run scripts/lookup.py entity 名稱，不要整份 grep index。"
+        "第二輪一次寫完三個 staging 候選檔。"
+        f"第三輪跑 uv run scripts/verify_batch.py {i} --selfcheck 並修正剩餘問題。"
+        f"劇透上限 Ch. {pending['end']}，禁止逐行逐章重讀 batch，不執行 publish。"
+        "完成後回報已讀章號與 batch 檔最後行號，不貼正文。"
+    )
+    if print_output:
+        print(dump(data))
+    return data
+
+
+def recap():
+    """從既有 accepted slices 重建 state/recap.md，供舊書目錄補建。"""
+    m = load("state/manifest.json")
+    parts = []
+    for b in m["batches"]:
+        path = slice_path(b["id"])
+        if not P(path).exists():
+            continue
+        title_line, skeleton_line = read(path).splitlines()[:2]
+        parts.append(
+            f"## Batch {b['id']:03} Ch. {b['start']} - {b['end']}\n"
+            + title_line
+            + "\n"
+            + skeleton_line
+            + "\n"
+        )
+    write("state/recap.md", "\n".join(parts))
+    print(len(parts), "batches in state/recap.md")
+    return len(parts)
+
+
 def window():
     p = current()
     m = load("state/manifest.json")
@@ -265,6 +387,8 @@ if __name__ == "__main__":
     subs = parser.add_subparsers(required=True)
     for fn, params in [
         (status, []),
+        (dispatch, []),
+        (recap, []),
         (window, []),
         (arcs, []),
         (packet, ["i"]),
@@ -276,7 +400,8 @@ if __name__ == "__main__":
             ["start", "end"],
         ),
     ]:
-        sub = subs.add_parser("bounded" if fn.__name__ == "<lambda>" else fn.__name__)
+        name = {"<lambda>": "bounded", "dispatch": "next"}.get(fn.__name__, fn.__name__)
+        sub = subs.add_parser(name)
         sub.set_defaults(fn=fn)
         for name in params:
             sub.add_argument(name, type=str if name == "word" else int)

@@ -1,6 +1,6 @@
 # Long Novel Analyzer
 
-一套可追溯、可續讀的長篇中文小說分析流程。把長篇文本切成批次，先做章節級摘要與索引，再做篇章結構、主題批評與界內問答；所有引文都回到來源檔驗證座標與文字。
+一套可追溯、可續讀的長篇中文小說分析流程。把長篇文本切成批次，先做章節級摘要與索引，再做篇章結構、主題批評與界內問答。所有引文都回到來源檔驗證座標與文字。
 
 本 repo 只含工具、提示模板、測試與環境設定，**不含任何小說正文、章節檔或分析成果**。
 
@@ -9,14 +9,14 @@
 - **L1**：逐批閱讀，產出表層劇情骨架、母題變化、人物鏡像、原文引證、實體與伏筆索引。
 - **L1.5**：只依 L1 切片與斷點訊號分篇，區分 `final` 與 `provisional`。
 - **L2**：逐篇分析局勢、主題、人物對照、母題演化與精選引文。
-- **L2.5 / L3**：用已驗收篇章與界內索引做跨篇專題與問答；有閱讀上限時，只使用界內資料。
+- **L2.5 / L3**：用已驗收篇章與界內索引做跨篇專題與問答。有閱讀上限時，只使用界內資料。
 
 ## 特色
 
 - 章號一律指輸入順序，切章異常會記錄。
 - 原文引證以解碼後 Unicode 字元座標定位，發布前驗證文字、結構與邊界。
-- 使用 OpenCC `s2t` 產生繁體閱讀本；轉換長度變動時停止，避免座標錯位。
-- `progress.json` 是唯一進度依據；批次可重抽、可恢復、不可並行發布。
+- 使用 OpenCC `s2t` 產生繁體閱讀本。轉換長度變動時停止，避免座標錯位。
+- `progress.json` 是唯一進度依據。批次可重抽、可恢復、不可並行發布。
 - 分析狀態與索引分離：短期狀態滾動更新，永久索引按事件章號追加。
 - 預設只讀指定範圍，避免用後文別名或命運回填前文。
 
@@ -41,13 +41,18 @@ $env:UV_CACHE_DIR = Join-Path $PWD '.uv-cache'
 ```powershell
 uv run scripts/preprocess.py raw/book.txt --encoding gb18030 --limit 300
 uv run scripts/stages.py status
+uv run scripts/stages.py next
 ```
+
+來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief。
+
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，閱讀子代理固定三輪完成一批。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
 
 後續批次、分篇、篇章分析與合併：
 
 ```powershell
-uv run scripts/verify_batch.py 1
-uv run scripts/verify_batch.py 1 --publish
+uv run scripts/verify_batch.py 1 --selfcheck
+uv run scripts/verify_batch.py 1 --fix --publish
 uv run scripts/stages.py window
 uv run scripts/stages.py arcs
 uv run scripts/stages.py packet 1
@@ -55,12 +60,27 @@ uv run scripts/stages.py finish 1
 uv run scripts/stages.py merge
 ```
 
+`--selfcheck` 與 `--fix` 會先自動修正機械錯誤再驗證，包含實體類別與名稱漂移、伏筆狀態未同步、關聯實體章號順序。無法自動修正的錯誤會印出具體修正指示。
+
+內建調度狀態機讓外部 runner 只需迴圈呼叫，輸出含下一個動作、讀寫檔清單、命令與子代理 brief。verify 失敗時把錯誤訊息以 `--failed` 傳回，下一步會是修復動作。
+
+```powershell
+uv run scripts/orchestrate.py next
+uv run scripts/orchestrate.py next --failed "驗證錯誤訊息"
+uv run scripts/spotcheck.py --seed 0 --count 3
+```
+
+spotcheck 以固定種子從已驗收批次抽樣，產出 staging/spotcheck_packet.json 供複核子代理核對骨架與章節內容是否相符，抽樣結果可重現。
+
 局部檢索與引文定位：
 
 ```powershell
 uv run scripts/lookup.py range raw/book.txt 1 5 --encoding gb18030
 uv run scripts/lookup.py quote raw/book.txt 1 "閱讀版原句" --encoding gb18030
+uv run scripts/lookup.py entity 角色名稱或別名
 ```
+
+entity 查詢回傳 canonical 最新紀錄、首次出現章號、全部別名與歷史狀態變化。查不到會列出相近名稱候選。
 
 ## 測試
 
@@ -77,5 +97,5 @@ uv run --locked python -m unittest discover -s tests
 ## 注意
 
 - `raw/`、`chapters/`、`batches/`、`staging/` 預設被 `.gitignore` 排除。
-- 分析與索引可能含劇透及原文片段；是否公開或推送請自行判斷。
+- 分析與索引可能含劇透及原文片段。是否公開或推送請自行判斷。
 - 本工具不附帶任何書籍內容，使用時請確認來源檔的授權與使用範圍。

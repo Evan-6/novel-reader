@@ -2,6 +2,7 @@ import argparse
 import re
 
 from core import (
+    P,
     batch_text,
     check,
     clean,
@@ -54,7 +55,7 @@ def schema(delta, b, history):
         check(
             set(x) == set(("record_type id status chapter note " + fields).split())
             and x["record_type"] == kind,
-            "Schema 欄位不符",
+            f"{x.get('id', '?')} Schema 欄位不符，期望欄位為 record_type id status chapter note {fields}",
         )
         check(
             all(
@@ -68,11 +69,11 @@ def schema(delta, b, history):
             re.fullmatch(prefix + r"\d{3,}", x["id"])
             and x["status"] in states
             and len(x["note"]) <= 40,
-            "ID、狀態或短述錯誤",
+            f"{x['id']} ID、狀態或短述錯誤，狀態須為 {'、'.join(states)} 且 note 限 40 字",
         )
         check(
             type(x["chapter"]) is int and b["start"] <= x["chapter"] <= b["end"],
-            "索引超出本批",
+            f"{x['id']} 索引章號 {x['chapter']} 超出本批 Ch. {b['start']} - {b['end']}",
         )
         check(
             isinstance(x[arr], list)
@@ -80,12 +81,16 @@ def schema(delta, b, history):
             "陣列不符",
         )
         prev = last.get(x["id"], x)
-        check(prev["chapter"] <= x["chapter"], "狀態時間倒序")
+        check(
+            prev["chapter"] <= x["chapter"],
+            f"{x['id']} 狀態時間倒序，前筆 Ch. {prev['chapter']} 本筆 Ch. {x['chapter']}",
+        )
         if entity:
             check(
                 x["category"] in ("character", "org", "item")
                 and x["category"] == prev["category"],
-                "類別不符",
+                f"{x['id']} 類別不符，期望 {prev['category']} 實際 {x['category']}，"
+                "請改回索引類別並還原 name 與 aliases，或先跑 --fix 自動修正",
             )
         last[x["id"]] = x
         first_seen.setdefault(x["id"], x["chapter"])
@@ -93,7 +98,8 @@ def schema(delta, b, history):
         for e in x.get("related_entities", []):
             check(
                 e in last and e.startswith("E") and first_seen[e] <= x["chapter"],
-                "關聯實體不存在或尚未出現",
+                f"{x['id']} 關聯實體 {e} 不存在或首次出現 Ch. {first_seen.get(e)} "
+                f"晚於伏筆 Ch. {x['chapter']}，請提前該實體首次紀錄或延後伏筆章號",
             )
     return last
 
@@ -127,7 +133,11 @@ def state_ids(s, last):
         if key[0] in "EF":
             check(key in last, "狀態 ID 缺索引")
             if key.startswith("F"):
-                check(r[2] == last[key]["status"], "伏筆狀態不符")
+                check(
+                    r[2] == last[key]["status"],
+                    f"{key} 伏筆狀態不符，狀態檔寫 [{r[2]}] 索引最新為 "
+                    f"[{last[key]['status']}]，請在 index_delta 補狀態更新或先跑 --fix",
+                )
     check(seen == names, "狀態標題不符")
     return ids
 
@@ -169,7 +179,121 @@ def archive(s, last, appearances, m, i, after_arc=False):
     return s
 
 
-def verify(i, release=False, ack=()):
+def quote_format_errors(report):
+    """回傳引文區塊中格式不符的行號，行號以報告檔第一行為 1。"""
+    errors = []
+    in_quotes = False
+    for n, line in enumerate(report.splitlines(), 1):
+        if line.startswith("- **關鍵原文引證**："):
+            in_quotes = True
+            continue
+        if line.startswith("- **疑點與反證**："):
+            break
+        if in_quotes and line.strip():
+            match = QUOTE.match(line)
+            if not match or match.end() != len(line):
+                errors.append(n)
+    return errors
+
+
+def same_name_warnings(hist, delta):
+    """新實體 ID 與既有實體同名時警告，避免同一事物被拆成兩個 ID。"""
+    known = {}
+    for x in hist:
+        if x["record_type"] == "entity":
+            known.setdefault(clean(x["name"]), set()).add(x["id"])
+    hist_ids = {x["id"] for x in hist}
+    warnings = []
+    for x in delta:
+        if x["record_type"] != "entity" or x["id"] in hist_ids:
+            continue
+        name = clean(x["name"])
+        others = known.get(name, set()) - {x["id"]}
+        if others and x["id"] not in warnings:
+            warnings.append(x["id"])
+            print(
+                "WARNING",
+                x["id"],
+                "同名新實體",
+                x["name"],
+                "已有",
+                " ".join(sorted(others)),
+            )
+        known.setdefault(name, set()).add(x["id"])
+    return warnings
+
+
+def fix_staging(i):
+    """修正 staging 候選檔中的機械錯誤，回傳修正說明清單。"""
+    m = load("state/manifest.json")
+    b = m["batches"][i - 1]
+    delta = rows("staging/index_delta.jsonl")
+    hist = rows(ENTITY) + rows(THREAD)
+    hist_last = {x["id"]: x for x in hist}
+    fixes = []
+    # a. 既有實體類別漂移時還原類別、名稱與別名
+    for x in delta:
+        prev = hist_last.get(x["id"])
+        if (
+            x.get("record_type") == "entity"
+            and prev
+            and x.get("category") != prev["category"]
+        ):
+            fixes.append(
+                f"{x['id']} 類別 {x['category']} 改回 {prev['category']}，"
+                "name 與 aliases 還原為索引值"
+            )
+            x["category"] = prev["category"]
+            x["name"] = prev["name"]
+            x["aliases"] = list(prev["aliases"])
+    # c. 關聯實體首次出現晚於伏筆章號時，提前其首次紀錄
+    first = {}
+    for x in delta:
+        if x.get("record_type") == "entity" and x["id"] not in hist_last:
+            first.setdefault(x["id"], x)
+    for x in delta:
+        for e in x.get("related_entities", []):
+            rec = first.get(e)
+            if (
+                rec
+                and rec["chapter"] > x["chapter"]
+                and b["start"] <= x["chapter"] <= b["end"]
+            ):
+                fixes.append(
+                    f"{e} 首次紀錄章號 {rec['chapter']} 提前至伏筆 {x['id']} 的 Ch. {x['chapter']}"
+                )
+                rec["chapter"] = x["chapter"]
+    # b. 狀態檔伏筆狀態未同步到 delta 時自動補紀錄
+    last = dict(hist_last)
+    for x in delta:
+        last[x["id"]] = x
+    delta_ids = {x["id"] for x in delta}
+    s = read("staging/rolling_state.next.md")
+    for fid, status in re.findall(
+        r"^- (F\d{3,}) \[(未解|部分回收|已解|確認誤導)\]", s, re.MULTILINE
+    ):
+        prev = last.get(fid)
+        if prev and prev["status"] != status and fid not in delta_ids:
+            delta.append(
+                {
+                    "record_type": "foreshadowing",
+                    "id": fid,
+                    "title": prev["title"],
+                    "status": status,
+                    "chapter": b["end"],
+                    "related_entities": list(prev["related_entities"]),
+                    "note": f"自動同步狀態至{status}",
+                }
+            )
+            fixes.append(f"{fid} 狀態 [{status}] 已自動補入 index_delta")
+    if fixes:
+        write("staging/index_delta.jsonl", lines(delta))
+        for f in fixes:
+            print("FIX", f)
+    return fixes
+
+
+def verify(i, release=False, ack=(), fix=False):
     p = current()
     m = load("state/manifest.json")
     check(
@@ -179,6 +303,8 @@ def verify(i, release=False, ack=()):
         "非下一批",
     )
     b = m["batches"][i - 1]
+    if fix:
+        fix_staging(i)
     text = batch_text(m, b)
     original(m)
     key = f"L1_batch_{i:03}.md"
@@ -230,7 +356,7 @@ def verify(i, release=False, ack=()):
             )
     hits = p.setdefault("appearances", {})
     titles = "\n".join(line for line in text.splitlines() if line.startswith("### "))
-    warnings = []
+    warnings = same_name_warnings(hist, delta)
     for e in sorted(old | {x["id"] for x in delta}):
         if e not in aliases:
             continue
@@ -243,8 +369,17 @@ def verify(i, release=False, ack=()):
             and (count >= 5 or mentions(titles, names))
             and not mentions(clean(report + "\n" + s), names)
         ):
-            warnings.append(e)
-            print("WARNING", e, count)
+            if e not in warnings:
+                warnings.append(e)
+            name = max(names, key=len)
+            print(
+                "WARNING",
+                e,
+                name,
+                f"本批提及 {count} 次但報告與狀態未點名，"
+                "請在骨架或鏡像補記其退場、死亡、決裂、話別或託付，"
+                "僅路過或轉述則回覆理由後以 --ack 確認",
+            )
     found = []
 
     def match(r):
@@ -265,7 +400,13 @@ def verify(i, release=False, ack=()):
 
     head, tail = report.split("- **關鍵原文引證**：", 1)
     block, end = tail.split("- **疑點與反證**：", 1)
-    check(not QUOTE.sub("", block).strip(), "引文格式錯誤")
+    bad_lines = quote_format_errors(report)
+    check(
+        not bad_lines and not QUOTE.sub("", block).strip(),
+        "引文格式錯誤：第 "
+        + "、".join(str(n) for n in bad_lines)
+        + " 行，格式須為兩格縮排的「- 「引文」（Ch. X｜說話者：...｜語境：正常/反諷/轉述｜用途：...）」",
+    )
     checked = (
         head
         + "- **關鍵原文引證**："
@@ -280,9 +421,17 @@ def verify(i, release=False, ack=()):
     s = archive(s, last, hits, m, i)
     if release:
         check(set(ack) == set(warnings), "需確認 WARNING ID")
+        recap = read("state/recap.md") if P("state/recap.md").exists() else ""
+        title_line, skeleton_line = report.splitlines()[:2]
         changes = {
             "accepted/L1_slices/" + key: checked,
             "state/rolling_state.md": s,
+            "state/recap.md": recap
+            + f"## Batch {i:03} Ch. {b['start']} - {b['end']}\n"
+            + title_line
+            + "\n"
+            + skeleton_line
+            + "\n\n",
             QUOTES: read(QUOTES) + lines(found),
         }
         for path, kind in [(ENTITY, "entity"), (THREAD, "foreshadowing")]:
@@ -303,9 +452,15 @@ if __name__ == "__main__":
     parser.add_argument("batch", type=int)
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--ack", nargs="*", default=[])
+    parser.add_argument("--fix", action="store_true", help="先自動修正機械錯誤再驗證")
+    parser.add_argument(
+        "--selfcheck",
+        action="store_true",
+        help="送驗前自檢，自動修正機械錯誤並列出其餘問題",
+    )
     args = parser.parse_args()
     try:
-        verify(args.batch, args.publish, args.ack)
+        verify(args.batch, args.publish, args.ack, fix=args.fix or args.selfcheck)
     except ValueError as exc:
         if "引文無法唯一定位" in str(exc) or "省略號不完整" in str(exc):
             p = current()

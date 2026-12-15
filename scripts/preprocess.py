@@ -83,12 +83,16 @@ def groups(lengths):
     return result[::-1]
 
 
-def prepare(file, encoding="utf8", limit=None, ad=None):
+def prepare(
+    file, encoding="utf8", limit=None, ad=None, exclude_title=None, story_limit=None
+):
     path = P(file).resolve().relative_to(P("raw").resolve())
     path = (P("raw") / path).as_posix()
     enc = codecs.lookup(encoding).name
     if enc == "utf-8-sig":
         enc = "utf-8"
+    exclude = list(exclude_title or [])
+    patterns = [re.compile(x) for x in exclude]
     m = {
         "path": path,
         "sha": digest(P(path).read_bytes()),
@@ -97,13 +101,18 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         "batches": [],
         "ad": ad,
         "limit": limit,
+        "exclude_title": exclude,
+        "story_limit": story_limit,
     }
     raw = original(m)
     log = []
+    duplicates = []
+    gaps = []
     cs = m["chapters"]
     last = None
     seen = set()
     offset = 0
+    story_count = 0
     for line in raw.splitlines(keepends=True):
         start = offset
         offset += len(line)
@@ -114,21 +123,34 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         if h:
             if limit and len(cs) >= limit:
                 break
+            if story_limit and story_count >= story_limit:
+                break
+            title = clean(h[2].strip())
+            story = not any(x.search(title) for x in patterns)
             num = number(h[1])
             flag = (
                 "重號"
                 if num in seen
                 else ("缺號或跳號" if last is not None and num != last + 1 else "")
             )
+            entry = {"chapter": len(cs) + 1, "number": h[1], "title": title}
+            if num in seen:
+                duplicates.append(entry)
+            elif last is not None and num != last + 1:
+                gaps.append(entry)
+            if not story:
+                flag = (flag + " 非正文").strip()
             log.append(f"{len(cs) + 1} 原章號 {h[1]} {flag}")
             seen.add(num)
             last = num
+            story_count += story
             cs.append(
                 {
                     "start": start,
                     "end": offset,
                     "number": h[1],
-                    "title": clean(h[2].strip()),
+                    "title": title,
+                    "story": story,
                     "spans": [],
                 }
             )
@@ -146,9 +168,25 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
             a = start + line.index(s)
             cs[-1]["spans"].append([a, a + len(s)])
     check(cs and (limit is None or len(cs) == limit), "找不到章節或上限超出來源")
+    empty = []
+    for n, c in enumerate(cs, 1):
+        if not c["spans"] and c.get("story", True):
+            c["story"] = False
+            empty.append({"chapter": n, "title": c["title"]})
+            log.append(f"{n} 空章自動標記非正文 {c['title']}")
+    story_count = sum(1 for c in cs if c.get("story", True))
+    check(
+        story_limit is None or story_count == story_limit,
+        "正文章數上限超出來源或範圍內含空章，請調整上限",
+    )
     p = current() if P("progress.json").exists() else {}
     if P("state/manifest.json").exists():
         old = load("state/manifest.json")
+        # 舊 manifest 沒有非正文欄位，缺欄位視為未排除、正文計數未啟用。
+        old.setdefault("exclude_title", [])
+        old.setdefault("story_limit", None)
+        for c in old["chapters"]:
+            c.setdefault("story", True)
         check(
             all(m[k] == old[k] for k in m if k not in ("batches", "chapters")),
             "來源或範圍已變更，請使用獨立書目錄",
@@ -167,11 +205,15 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         P(folder).mkdir(parents=True, exist_ok=True)
     sizes = []
     for n, c in enumerate(cs, 1):
-        check(c["spans"], f"Ch.{n} 無正文，請核對切章")
+        check(
+            c["spans"] or not c.get("story", True),
+            f"Ch.{n} 無正文，請核對切章",
+        )
         text = render(m, n)
         c["sha"] = digest(text.encode())
         sizes.append(len(text))
         write(f"chapters/ch_{n:04}.txt", text)
+    exceptions = []
     for i, (a, b) in enumerate(groups(sizes), 1):
         text = "".join(
             P(f"chapters/ch_{n:04}.txt").read_text(encoding="utf8")
@@ -188,6 +230,7 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         )
         if not (17 <= b - a + 1 <= 25 and 40000 <= len(text) <= 55000):
             log.append(f"批次 {i} 篇幅例外 {b - a + 1}章 {len(text)}字元")
+            exceptions.append({"batch": i, "chapters": b - a + 1, "size": len(text)})
         p.setdefault("L1", {}).setdefault(str(i), "pending")
     if P("state/manifest.json").exists():
         check(old == m, "批次劃分改變，請另建書目錄")
@@ -201,6 +244,26 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         )
     write("state/chapter_anomalies.log", "\n".join(log) + "\n")
     write("state/manifest.json", dump(m))
+    report = {
+        "chapters": len(cs),
+        "story_chapters": story_count,
+        "non_story": [
+            {"chapter": n, "title": c["title"]}
+            for n, c in enumerate(cs, 1)
+            if not c.get("story", True)
+        ],
+        "duplicates": duplicates,
+        "gaps": gaps,
+        "empty_chapters": empty,
+        "short_chapters": [
+            {"chapter": n, "title": cs[n - 1]["title"], "chars": sizes[n - 1]}
+            for n in range(1, len(cs) + 1)
+            if cs[n - 1].get("story", True) and sizes[n - 1] < 800
+        ],
+        "batches": len(m["batches"]),
+        "batch_exceptions": exceptions,
+    }
+    write("state/source_report.json", dump(report))
     for k, v in [("L1_5", "pending"), ("L2", {}), ("L3", "pending"), ("window_end", 0)]:
         p.setdefault(k, v)
     write("progress.json", dump(p))
@@ -210,21 +273,48 @@ def prepare(file, encoding="utf8", limit=None, ad=None):
         "index/quotes.jsonl",
         "accepted/L2_arcs/master_quotes_index.md",
         "state/rolling_state.md",
+        "state/recap.md",
     ]:
         if not P(f).exists():
             write(
                 f,
                 "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n"
-                if f.startswith("state")
+                if f.endswith("rolling_state.md")
                 else "",
             )
-    print(len(cs), "chapters", len(m["batches"]), "batches")
+    print(
+        len(cs),
+        "chapters",
+        story_count,
+        "story",
+        len(m["batches"]),
+        "batches",
+    )
+    print(
+        f"異常摘要：重號 {len(report['duplicates'])}、"
+        f"缺號或跳號 {len(report['gaps'])}、"
+        f"非正文 {len(report['non_story'])}、"
+        f"異常短章 {len(report['short_chapters'])}、"
+        f"批次例外 {len(report['batch_exceptions'])}，"
+        "詳見 state/source_report.json"
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("file")
     parser.add_argument("--encoding", default="utf8")
-    parser.add_argument("--limit", type=int)
+    parser.add_argument("--limit", type=int, help="輸入順序章數上限，含非正文")
     parser.add_argument("--ad")
+    parser.add_argument(
+        "--exclude-title",
+        action="append",
+        metavar="REGEX",
+        help="章名符合此正則者標記為非正文，可重複指定",
+    )
+    parser.add_argument(
+        "--story-limit",
+        type=int,
+        help="正文章數上限，非正文章節不計入",
+    )
     prepare(**vars(parser.parse_args()))

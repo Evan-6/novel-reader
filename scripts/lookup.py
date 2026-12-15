@@ -2,11 +2,13 @@
 
 import argparse
 import codecs
+import difflib
 
 from core import (
     P,
     body,
     check,
+    clean,
     current,
     digest,
     dump,
@@ -21,6 +23,7 @@ from core import (
 )
 from preprocess import HEADER
 from stages import QUOTES, arc
+from verify_batch import ENTITY
 
 
 def segment(file, start, end, encoding="utf8"):
@@ -70,6 +73,62 @@ def quote(file, chapter, text, encoding):
     print(dump(q))
 
 
+def entity(name):
+    """依名稱或別名查實體索引，回傳 canonical 紀錄與歷史。"""
+    records = rows(ENTITY)
+    by_id = {}
+    for x in records:
+        by_id.setdefault(x["id"], []).append(x)
+    key = clean(name)
+    hits = [
+        eid
+        for eid, xs in by_id.items()
+        if any(clean(a) == key for x in xs for a in [x["name"], *x["aliases"]])
+    ]
+    if not hits:
+        names = sorted({a for x in records for a in [x["name"], *x["aliases"]]})
+        candidates = [n for n in names if key in clean(n) or clean(n) in key]
+        candidates += [
+            n
+            for n in difflib.get_close_matches(name, names, n=5)
+            if n not in candidates
+        ]
+        data = {"found": False, "query": name, "candidates": candidates[:8]}
+        print(f"查不到實體「{name}」")
+        if candidates:
+            print("相近名稱候選：" + "、".join(candidates[:8]))
+        print(dump(data))
+        return data
+    out = []
+    for eid in hits:
+        xs = by_id[eid]
+        aliases = []
+        for x in xs:
+            for a in [x["name"], *x["aliases"]]:
+                if a not in aliases:
+                    aliases.append(a)
+        out.append(
+            {
+                "id": eid,
+                "canonical": xs[-1],
+                "first_chapter": xs[0]["chapter"],
+                "aliases": aliases,
+                "history": [
+                    {
+                        "chapter": x["chapter"],
+                        "status": x["status"],
+                        "name": x["name"],
+                        "note": x["note"],
+                    }
+                    for x in xs
+                ],
+            }
+        )
+    data = {"found": True, "query": name, "entities": out}
+    print(dump(data))
+    return data
+
+
 def supplement(i):
     p = current()
     m = load("state/manifest.json")
@@ -110,11 +169,14 @@ if __name__ == "__main__":
         (read_range, "range", ["file", "start", "end"]),
         (quote, "quote", ["file", "chapter", "text"]),
         (supplement, "supplement", ["i"]),
+        (entity, "entity", ["name"]),
     ]:
         sub = subs.add_parser(name)
         sub.set_defaults(fn=fn)
         for field in fields:
-            sub.add_argument(field, type=str if field in ("file", "text") else int)
+            sub.add_argument(
+                field, type=str if field in ("file", "text", "name") else int
+            )
         if "file" in fields:
             sub.add_argument("--encoding", default="utf8")
     args = vars(parser.parse_args())
