@@ -24,6 +24,9 @@ MEMORY_PACK = "staging/memory_pack.md"
 # 再多會稀釋閱讀子代理注意力，省略部分改用 lookup 按需查詢。
 MEMORY_ENTITY_LIMIT = 80
 MEMORY_THREAD_LIMIT = 80
+# 未解伏筆最新紀錄距離派發起始章超過此章數即休眠，約 15 批。
+# 休眠伏筆只列索引提示，不佔完整卡片配額，綁定實體也不再強制保留。
+MEMORY_THREAD_DORMANT_CHAPTERS = 300
 
 
 def slice_path(i):
@@ -38,11 +41,21 @@ def read_segments(total_lines):
     return [{"offset": offset, "limit": 40} for offset in range(1, total_lines + 1, 40)]
 
 
-def memory_pack(active_ids, entity_rows, thread_rows, batch=None):
+def dormant_thread(thread, start_chapter):
+    return (
+        start_chapter is not None
+        and start_chapter - thread["chapter"] > MEMORY_THREAD_DORMANT_CHAPTERS
+    )
+
+
+def memory_pack(active_ids, entity_rows, thread_rows, batch=None, start_chapter=None):
     """從 index 組裝派發記憶包，人物與伏筆狀態不靠 rolling state 維護。
 
     實體卡取 active_entities 每個實體的最新紀錄，伏筆卡只取未解與
-    部分回收者。超過上限時優先保留綁定未解伏筆與最近更新的實體，
+    部分回收者。最新紀錄距離派發起始章超過
+    MEMORY_THREAD_DORMANT_CHAPTERS 章的伏筆視為休眠，只列索引提示，
+    不佔完整卡片配額，綁定實體也不再享有強制保留優先序。
+    超過上限時優先保留綁定活躍伏筆與最近更新的實體，
     伏筆保留最近更新者，省略數量註明在檔案末尾。
     """
     entities = {}
@@ -54,16 +67,19 @@ def memory_pack(active_ids, entity_rows, thread_rows, batch=None):
     open_threads = [
         xs[-1] for xs in threads.values() if xs[-1]["status"] in ("未解", "部分回收")
     ]
-    bound = {e for t in open_threads for e in t["related_entities"]}
+    active_threads = [t for t in open_threads if not dormant_thread(t, start_chapter)]
+    dormant_threads = [t for t in open_threads if dormant_thread(t, start_chapter)]
+    bound = {e for t in active_threads for e in t["related_entities"]}
     candidates = [e for e in active_ids if e in entities]
     candidates.sort(
         key=lambda e: (e in bound, entities[e][-1]["chapter"]), reverse=True
     )
     selected = candidates[:MEMORY_ENTITY_LIMIT]
     omitted_entities = len(candidates) - len(selected)
-    open_threads.sort(key=lambda t: t["chapter"], reverse=True)
-    shown_threads = open_threads[:MEMORY_THREAD_LIMIT]
-    omitted_threads = len(open_threads) - len(shown_threads)
+    active_threads.sort(key=lambda t: t["chapter"], reverse=True)
+    shown_threads = active_threads[:MEMORY_THREAD_LIMIT]
+    omitted_threads = len(active_threads) - len(shown_threads)
+    dormant_threads.sort(key=lambda t: t["chapter"], reverse=True)
 
     lines = [
         f"# 派發記憶包 Batch {batch:03}" if batch else "# 派發記憶包",
@@ -98,6 +114,17 @@ def memory_pack(active_ids, entity_rows, thread_rows, batch=None):
             f"- {t['id']} {t['title']} [{t['status']}] 埋設 Ch. {xs[0]['chapter']}，"
             f"最新 Ch. {t['chapter']}，關聯 {related}：{t['note']}"
         )
+    if dormant_threads:
+        lines += ["", "## 休眠伏筆索引"]
+        entries = []
+        for t in dormant_threads:
+            xs = threads[t["id"]]
+            related = "、".join(t["related_entities"]) or "無"
+            entries.append(
+                f"{t['id']} {t['title']}（埋設 Ch. {xs[0]['chapter']}，關聯 {related}）"
+            )
+        for i in range(0, len(entries), 10):
+            lines.append("- " + "｜".join(entries[i : i + 10]))
     if omitted_entities or omitted_threads:
         lines += [
             "",
@@ -114,6 +141,7 @@ def memory_pack(active_ids, entity_rows, thread_rows, batch=None):
         "threads": len(shown_threads),
         "omitted_entities": omitted_entities,
         "omitted_threads": omitted_threads,
+        "dormant_threads": len(dormant_threads),
     }
 
 
@@ -188,10 +216,13 @@ def dispatch(print_output=True):
             hit = re.match(r"- (E\d{3,}) ", line)
             if hit:
                 active_ids.append(hit[1])
-    # 綁定未解或部分回收伏筆的實體強制保留，避免精簡狀態後造新 ID。
+    # 綁定活躍未解或部分回收伏筆的實體強制保留，避免精簡狀態後造新 ID。
+    # 休眠伏筆綁定的實體不再強制保留，除非已在 rolling state Active。
     thread_latest = {x["id"]: x for x in thread_rows}
     for thread in thread_latest.values():
-        if thread["status"] in ("未解", "部分回收"):
+        if thread["status"] in ("未解", "部分回收") and not dormant_thread(
+            thread, pending["start"]
+        ):
             for e in thread["related_entities"]:
                 if e not in active_ids:
                     active_ids.append(e)
@@ -206,7 +237,9 @@ def dispatch(print_output=True):
         for e in active_ids
         if e in latest
     ]
-    pack = memory_pack(active_ids, entity_rows, thread_rows, batch=i)
+    pack = memory_pack(
+        active_ids, entity_rows, thread_rows, batch=i, start_chapter=pending["start"]
+    )
     batch_lines = len(read(f"batches/batch_{i:03}.txt").splitlines())
     segments = read_segments(batch_lines)
     story_span = [story_no[n] for n in span if n in story_no]

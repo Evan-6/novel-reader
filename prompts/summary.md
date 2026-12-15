@@ -5,7 +5,7 @@
 ## 素材
 
 - 先讀 staging/summary_plan.json，取得每段的規範章號起訖、目標字數、字數上下限與涵蓋的 L1 批次編號。
-- 素材只用對應批次的 accepted/L1_slices/L1_batch_NNN.md 切片與 state/recap.md。
+- 素材只用對應批次的 accepted/L1_slices/L1_batch_NNN.md 切片與對應區間的 state/recap.md 段落，不全量載入 recap。
 - 不讀 raw/、chapters/、batches/ 原文，不用先驗知識補劇情。切片沒有的內容不要寫。
 - plan 只涵蓋已驗收範圍，未納入的章節不要自行延伸。
 

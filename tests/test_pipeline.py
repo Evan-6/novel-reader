@@ -29,6 +29,7 @@ from stages import (
     bounded,
     dispatch,
     finish,
+    memory_pack,
     merge,
     packet,
     read_segments,
@@ -582,6 +583,111 @@ class Pipeline(unittest.TestCase):
         self.assertIn("F001 燈 [未解]", text)
         self.assertNotIn("F002", text)
         self.assertNotIn("舊謎", text)
+
+    def test_memory_pack_dormant_threads(self):
+        entities = [
+            dict(E, id=f"E{n:03}", name=f"人物{n}", chapter=1 if n == 1 else 400)
+            for n in range(1, 82)
+        ]
+        threads = [dict(F, chapter=1, related_entities=["E001"])] + [
+            dict(
+                F,
+                id=f"F{n:03}",
+                title=f"活躍線{n}",
+                chapter=400,
+                related_entities=["E002"],
+            )
+            for n in range(2, 82)
+        ]
+        pack = memory_pack(
+            [x["id"] for x in entities],
+            entities,
+            threads,
+            batch=20,
+            start_chapter=400,
+        )
+        self.assertEqual(pack["entities"], 80)
+        self.assertEqual(pack["threads"], 80)
+        self.assertEqual(pack["dormant_threads"], 1)
+        self.assertEqual(pack["omitted_threads"], 0)
+        text = read("staging/memory_pack.md")
+        self.assertIn("## 休眠伏筆索引", text)
+        self.assertIn("F001 燈（埋設 Ch. 1，關聯 E001）", text)
+        # E001 只綁定休眠伏筆且最久未更新，不再享有強制保留優先序。
+        self.assertNotIn("- E001 ", text)
+        self.assertIn("- E081 ", text)
+
+    def test_dispatch_dormant_thread_not_forced(self):
+        self.stage(1)
+        verify(1, True)
+        write("state/rolling_state.md", EMPTY)
+        manifest = load("state/manifest.json")
+        manifest["batches"][1]["start"] = 400
+        manifest["batches"][1]["end"] = 416
+        write("state/manifest.json", dump(manifest))
+        data = dispatch()
+        self.assertEqual(data["next"]["active_entities"], [])
+        self.assertEqual(data["next"]["memory_pack"]["dormant_threads"], 1)
+        self.assertIn("## 休眠伏筆索引", read("staging/memory_pack.md"))
+
+    def test_append_extends_batches_and_rejects_prefix_change(self):
+        self.stage(1)
+        verify(1, True)
+        old_manifest = load("state/manifest.json")
+        old_progress = current()
+        protected = {
+            path: read(path)
+            for path in [
+                "accepted/L1_slices/L1_batch_001.md",
+                ENTITY,
+                THREAD,
+                QUOTES,
+                "state/recap.md",
+            ]
+        }
+        write(
+            "raw/a.txt",
+            self.raw
+            + "".join(
+                f"第{n}章 {'宣傳新書' if n == 40 else f'標題{n}'}\n正文{n}。\n"
+                for n in range(35, 55)
+            ),
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = prepare("raw/a.txt", exclude_title=["宣傳"], append=True)
+        self.assertIn("新增 20 章、1 批，總批數 3", out.getvalue())
+        self.assertEqual(result["added_chapters"], 20)
+        self.assertEqual(result["added_batches"], 1)
+        manifest = load("state/manifest.json")
+        self.assertEqual(len(manifest["chapters"]), 54)
+        self.assertEqual(manifest["batches"][:2], old_manifest["batches"])
+        self.assertEqual(manifest["batches"][2]["start"], 35)
+        self.assertEqual(manifest["batches"][2]["end"], 54)
+        self.assertFalse(manifest["chapters"][39]["story"])
+        for old, new in zip(old_manifest["chapters"], manifest["chapters"]):
+            self.assertEqual(
+                {k: v for k, v in new.items() if k != "end"},
+                {k: v for k, v in old.items() if k != "end"},
+            )
+        progress = current()
+        self.assertEqual(progress["L1"]["1"], "verified")
+        self.assertEqual(progress["L1"]["2"], old_progress["L1"]["2"])
+        self.assertEqual(progress["L1"]["3"], "pending")
+        self.assertTrue(Path("batches/batch_003.txt").exists())
+        self.assertEqual(load("state/source_report.json")["chapters"], 54)
+        for path, text in protected.items():
+            self.assertEqual(read(path), text)
+        manifest_text = read("state/manifest.json")
+        progress_text = read("progress.json")
+        write(
+            "raw/a.txt",
+            read("raw/a.txt").replace("第1章 標題1", "第1章 標題X", 1),
+        )
+        with self.assertRaisesRegex(ValueError, "來源前段與既有 manifest 不一致"):
+            prepare("raw/a.txt", exclude_title=["宣傳"], append=True)
+        self.assertEqual(read("state/manifest.json"), manifest_text)
+        self.assertEqual(read("progress.json"), progress_text)
 
     def test_groups(self):
         g = groups([2300] * 1000)

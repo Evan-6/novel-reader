@@ -84,6 +84,164 @@ def groups(lengths):
     return result[::-1]
 
 
+def append_import(m, cs, log, duplicates, gaps, empty, story_count):
+    """連載增量追加。只切新增章節，不動已驗收產物與既有進度狀態。"""
+    check(
+        P("state/manifest.json").exists() and P("progress.json").exists(),
+        "--append 需要既有匯入，請先一般匯入",
+    )
+    old = load("state/manifest.json")
+    old.setdefault("exclude_title", [])
+    old.setdefault("story_limit", None)
+    for c in old["chapters"]:
+        c.setdefault("story", True)
+    old_count = len(old["chapters"])
+    check(
+        len(cs) >= old_count,
+        "來源前段與既有 manifest 不一致，請使用獨立目錄或 --force（無驗收時）",
+    )
+    # 前段逐章核對章號、標題、正文標記、座標與閱讀本雜湊。
+    # 座標也須一致，否則既有引文位置會失效。末章 end 可因後接新章而延伸。
+    for n in range(1, old_count + 1):
+        new = cs[n - 1]
+        prev = old["chapters"][n - 1]
+        same = (
+            new["number"] == prev["number"]
+            and new["title"] == prev["title"]
+            and new.get("story", True) == prev.get("story", True)
+            and new["start"] == prev["start"]
+            and new["spans"] == prev["spans"]
+            and (n == old_count or new["end"] == prev["end"])
+            and digest(render(m, n).encode()) == prev.get("sha")
+        )
+        check(
+            same,
+            "來源前段與既有 manifest 不一致，請使用獨立目錄或 --force（無驗收時）",
+        )
+    progress = current()
+    for folder in [
+        "chapters",
+        "batches",
+        "staging",
+        "accepted/L1_slices",
+        "accepted/L1_5",
+        "accepted/L2_arcs",
+        "accepted/L3_master",
+        "state",
+        "index",
+    ]:
+        P(folder).mkdir(parents=True, exist_ok=True)
+    sizes = []
+    for n in range(1, old_count + 1):
+        sizes.append(len(P(f"chapters/ch_{n:04}.txt").read_text(encoding="utf8")))
+    new_chapters = []
+    for n in range(old_count + 1, len(cs) + 1):
+        c = cs[n - 1]
+        check(
+            c["spans"] or not c.get("story", True),
+            f"Ch.{n} 無正文，請核對切章",
+        )
+        text = render(m, n)
+        c["sha"] = digest(text.encode())
+        sizes.append(len(text))
+        new_chapters.append((n, text))
+    chapters = [dict(c) for c in old["chapters"]]
+    if old_count:
+        chapters[-1]["end"] = cs[old_count - 1]["end"]
+    chapters.extend(cs[old_count:])
+    batches = [dict(b) for b in old["batches"]]
+    new_batches = []
+    if new_chapters:
+        for a, b in groups(sizes[old_count:]):
+            start = old_count + a
+            end = old_count + b
+            text = "".join(dict(new_chapters)[n] for n in range(start, end + 1))
+            batch = {
+                "id": len(batches) + 1,
+                "start": start,
+                "end": end,
+                "size": len(text),
+                "sha": digest(text.encode()),
+            }
+            batches.append(batch)
+            new_batches.append((batch, text))
+            if not (17 <= end - start + 1 <= 25 and 40000 <= len(text) <= 55000):
+                log.append(
+                    f"批次 {batch['id']} 篇幅例外 {end - start + 1}章 {len(text)}字元"
+                )
+    for n, text in new_chapters:
+        write(f"chapters/ch_{n:04}.txt", text)
+    for batch, text in new_batches:
+        write(f"batches/batch_{batch['id']:03}.txt", text)
+    m["chapters"] = chapters
+    m["batches"] = batches
+    write("state/chapter_anomalies.log", "\n".join(log) + "\n")
+    write("state/manifest.json", dump(m))
+    exceptions = [
+        {"batch": b["id"], "chapters": b["end"] - b["start"] + 1, "size": b["size"]}
+        for b in batches
+        if not (17 <= b["end"] - b["start"] + 1 <= 25 and 40000 <= b["size"] <= 55000)
+    ]
+    report = {
+        "chapters": len(chapters),
+        "story_chapters": story_count,
+        "non_story": [
+            {"chapter": n, "title": c["title"]}
+            for n, c in enumerate(chapters, 1)
+            if not c.get("story", True)
+        ],
+        "duplicates": duplicates,
+        "gaps": gaps,
+        "empty_chapters": empty,
+        "short_chapters": [
+            {"chapter": n, "title": chapters[n - 1]["title"], "chars": sizes[n - 1]}
+            for n in range(1, len(chapters) + 1)
+            if chapters[n - 1].get("story", True) and sizes[n - 1] < 800
+        ],
+        "batches": len(batches),
+        "batch_exceptions": exceptions,
+    }
+    write("state/source_report.json", dump(report))
+    progress.setdefault("L1", {})
+    for b in batches:
+        progress["L1"].setdefault(str(b["id"]), "pending")
+    for k, v in [("L1_5", "pending"), ("L2", {}), ("L3", "pending"), ("window_end", 0)]:
+        progress.setdefault(k, v)
+    write("progress.json", dump(progress))
+    for f in [
+        "index/entities.jsonl",
+        "index/foreshadowing.jsonl",
+        "index/quotes.jsonl",
+        "accepted/L2_arcs/master_quotes_index.md",
+        "state/rolling_state.md",
+        "state/recap.md",
+    ]:
+        if not P(f).exists():
+            write(
+                f,
+                "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n"
+                if f.endswith("rolling_state.md")
+                else "",
+            )
+    print(
+        f"新增 {len(new_chapters)} 章、{len(new_batches)} 批，"
+        f"總批數 {len(batches)}，總章數 {len(chapters)}，正文 {story_count} 章"
+    )
+    print(
+        f"異常摘要：重號 {len(report['duplicates'])}、"
+        f"缺號或跳號 {len(report['gaps'])}、"
+        f"非正文 {len(report['non_story'])}、"
+        f"異常短章 {len(report['short_chapters'])}、"
+        f"批次例外 {len(report['batch_exceptions'])}，"
+        "詳見 state/source_report.json"
+    )
+    return {
+        "added_chapters": len(new_chapters),
+        "added_batches": len(new_batches),
+        "batches": len(batches),
+    }
+
+
 def prepare(
     file,
     encoding="utf8",
@@ -92,7 +250,9 @@ def prepare(
     exclude_title=None,
     story_limit=None,
     force=False,
+    append=False,
 ):
+    check(not (force and append), "--force 與 --append 不可同時使用")
     path = P(file).resolve().relative_to(P("raw").resolve())
     path = (P("raw") / path).as_posix()
     enc = codecs.lookup(encoding).name
@@ -186,6 +346,8 @@ def prepare(
         story_limit is None or story_count == story_limit,
         "正文章數上限超出來源或範圍內含空章，請調整上限",
     )
+    if append:
+        return append_import(m, cs, log, duplicates, gaps, empty, story_count)
     if force:
         if P("progress.json").exists():
             old_progress = load("progress.json")
@@ -344,6 +506,11 @@ if __name__ == "__main__":
         "--story-limit",
         type=int,
         help="正文章數上限，非正文章節不計入",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="連載增量追加，只切新增章節並延伸批次，不動已驗收產物",
     )
     parser.add_argument(
         "--force",

@@ -47,9 +47,9 @@ uv run scripts/stages.py status
 uv run scripts/stages.py next
 ```
 
-來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。
+來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。連載來源更新變長時，用相同編碼與 `--exclude-title` 參數加 `--append` 增量追加，只切新增章節並延伸 manifest 與 progress，新批次接在既有批次之後且為 pending，不動已驗收切片、index、recap 與既有進度狀態。追加前會逐章核對新來源前段的章號、標題、正文標記、座標與閱讀本雜湊，前段不一致就拒絕，須改用獨立目錄或在無驗收時用 `--force`。
 
-匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定未解伏筆與最近更新者。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定活躍未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與活躍未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定活躍伏筆與最近更新者。未解或部分回收伏筆的最新紀錄距離派發起始章超過 300 章（約 15 批，門檻常數 MEMORY_THREAD_DORMANT_CHAPTERS）即視為休眠伏筆，不佔完整卡片配額，改列在記憶包末尾休眠伏筆索引，綁定實體也不再強制保留，除非同時綁定活躍伏筆或在 rolling state Active。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。recap 使用規範：L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。recap 全量僅供 L1.5 分篇與人工回顧，分段摘要只按區間取對應 recap 段落，不全量載入。
 
 後續批次、分篇、篇章分析與合併：
 
@@ -83,7 +83,7 @@ uv run scripts/summary.py plan --chapters-per-segment 20 --words-per-segment 800
 uv run scripts/summary.py check
 ```
 
-plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要寫入 accepted/summary.md，每段標題為「## Ch. 起-訖」。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
+plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要生成只取對應區間的 recap 段落，不全量載入 recap。摘要寫入 accepted/summary.md，每段標題為「## Ch. 起-訖」。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
 
 局部檢索與引文定位：
 
