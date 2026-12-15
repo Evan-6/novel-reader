@@ -31,6 +31,7 @@ from stages import (
     finish,
     merge,
     packet,
+    read_segments,
     recap,
     search,
     window,
@@ -498,6 +499,47 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(check_summary(), 1)
         write("accepted/summary.md", text.replace("## Ch. 1-10", "## Ch. 1-9"))
         self.assertEqual(check_summary(), 1)
+
+    def test_force_reimport(self):
+        with self.assertRaises(ValueError):
+            prepare("raw/a.txt", limit=4)
+        prepare("raw/a.txt", limit=4, force=True)
+        self.m = load("state/manifest.json")
+        self.assertEqual(len(self.m["chapters"]), 4)
+        self.assertEqual(current()["L1"], {"1": "pending"})
+        self.stage(1)
+        verify(1, True)
+        with self.assertRaisesRegex(ValueError, "已有已驗收批次"):
+            prepare("raw/a.txt", force=True)
+        self.assertEqual(len(load("state/manifest.json")["chapters"]), 4)
+        self.assertEqual(current()["L1"]["1"], "verified")
+
+    def test_dispatch_segments_and_thread_entities(self):
+        self.assertEqual([x["offset"] for x in read_segments(138)], [1, 41, 81, 121])
+        self.assertEqual(
+            [x["offset"] for x in read_segments(161)], [1, 41, 81, 121, 161]
+        )
+        self.assertEqual([x["offset"] for x in read_segments(40)], [1])
+        self.stage(1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            verify(1, True)
+        self.assertIn("delta 2 entities 1 threads 1", out.getvalue())
+        # 模擬精簡時 E001 被移出 Active，未解伏筆 F001 仍綁定它。
+        write(
+            "state/rolling_state.md",
+            EMPTY.replace("# Threads", "# Threads\n- F001 [未解] 燈"),
+        )
+        data = dispatch()
+        self.assertEqual([x["id"] for x in data["next"]["active_entities"]], ["E001"])
+        lines_count = len(read("batches/batch_002.txt").splitlines())
+        segments = data["next"]["read_segments"]
+        self.assertEqual(
+            [x["offset"] for x in segments],
+            [x["offset"] for x in read_segments(lines_count)],
+        )
+        self.assertIn(f"共 {lines_count} 行", data["next"]["brief"])
+        self.assertIn("原始輸出尾段", data["next"]["brief"])
 
     def test_groups(self):
         g = groups([2300] * 1000)

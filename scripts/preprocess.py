@@ -1,6 +1,7 @@
 import argparse
 import codecs
 import re
+import shutil
 
 from core import P, body, check, clean, current, digest, dump, load, original, write
 
@@ -84,7 +85,13 @@ def groups(lengths):
 
 
 def prepare(
-    file, encoding="utf8", limit=None, ad=None, exclude_title=None, story_limit=None
+    file,
+    encoding="utf8",
+    limit=None,
+    ad=None,
+    exclude_title=None,
+    story_limit=None,
+    force=False,
 ):
     path = P(file).resolve().relative_to(P("raw").resolve())
     path = (P("raw") / path).as_posix()
@@ -179,6 +186,27 @@ def prepare(
         story_limit is None or story_count == story_limit,
         "正文章數上限超出來源或範圍內含空章，請調整上限",
     )
+    if force:
+        if P("progress.json").exists():
+            old_progress = load("progress.json")
+            check(
+                not any(v == "verified" for v in old_progress.get("L1", {}).values()),
+                "已有已驗收批次，--force 拒絕覆寫，請使用獨立書目錄",
+            )
+        for target in [
+            "progress.json",
+            "state",
+            "chapters",
+            "batches",
+            "index",
+            "staging",
+            "accepted",
+        ]:
+            path = P(target)
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.exists():
+                path.unlink()
     p = current() if P("progress.json").exists() else {}
     if P("state/manifest.json").exists():
         old = load("state/manifest.json")
@@ -316,5 +344,10 @@ if __name__ == "__main__":
         "--story-limit",
         type=int,
         help="正文章數上限，非正文章節不計入",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="無已驗收批次時清除舊匯入產物並重新匯入，有已驗收批次時拒絕",
     )
     prepare(**vars(parser.parse_args()))

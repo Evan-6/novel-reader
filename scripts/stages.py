@@ -29,6 +29,10 @@ def arc_path(i):
     return f"accepted/L2_arcs/arc_{i:02}.md"
 
 
+def read_segments(total_lines):
+    return [{"offset": offset, "limit": 40} for offset in range(1, total_lines + 1, 40)]
+
+
 def verified(m, p):
     n = 0
     for b in m["batches"]:
@@ -98,6 +102,13 @@ def dispatch(print_output=True):
             hit = re.match(r"- (E\d{3,}) ", line)
             if hit:
                 active_ids.append(hit[1])
+    # 綁定未解或部分回收伏筆的實體強制保留，避免精簡狀態後造新 ID。
+    thread_latest = {x["id"]: x for x in rows(THREAD)}
+    for thread in thread_latest.values():
+        if thread["status"] in ("未解", "部分回收"):
+            for e in thread["related_entities"]:
+                if e not in active_ids:
+                    active_ids.append(e)
     active_entities = [
         {
             "id": e,
@@ -109,6 +120,8 @@ def dispatch(print_output=True):
         for e in active_ids
         if e in latest
     ]
+    batch_lines = len(read(f"batches/batch_{i:03}.txt").splitlines())
+    segments = read_segments(batch_lines)
     story_span = [story_no[n] for n in span if n in story_no]
     non_story = [n for n in span if n not in story_no]
     data = {
@@ -128,6 +141,7 @@ def dispatch(print_output=True):
                 "state/rolling_state.md",
                 f"batches/batch_{i:03}.txt",
             ],
+            "read_segments": segments,
             "write": [
                 f"staging/L1_batch_{i:03}.md",
                 "staging/rolling_state.next.md",
@@ -150,13 +164,15 @@ def dispatch(print_output=True):
         f"你是 L1 閱讀子代理，只做 Batch {i:03}，"
         f"規範章號 Ch. {pending['start']} - {pending['end']}。{note}"
         "固定三輪。第一輪平行讀入 prompts/L1_subagent_prompt.md、"
-        "state/rolling_state.md 與 batch 檔四段，offset 1、41、81、121，limit 40。"
+        f"state/rolling_state.md 與 batch 檔共 {batch_lines} 行，分 {len(segments)} 段，"
+        f"offset {'、'.join(str(s['offset']) for s in segments)}，limit 均為 40。"
         "實體 ID 優先沿用派發資料 active_entities 的清單，"
         "查不到才跑 uv run scripts/lookup.py entity 名稱，不要整份 grep index。"
         "第二輪一次寫完三個 staging 候選檔。"
         f"第三輪跑 uv run scripts/verify_batch.py {i} --selfcheck 並修正剩餘問題。"
         f"劇透上限 Ch. {pending['end']}，禁止逐行逐章重讀 batch，不執行 publish。"
-        "完成後回報已讀章號與 batch 檔最後行號，不貼正文。"
+        "完成後回報已讀章號與 batch 檔最後行號，並附 verify --selfcheck 原始輸出尾段，"
+        "統計以 verify 輸出為準，不貼正文。"
     )
     if print_output:
         print(dump(data))

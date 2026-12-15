@@ -35,6 +35,8 @@ Windows 若無法寫入預設快取：
 $env:UV_CACHE_DIR = Join-Path $PWD '.uv-cache'
 ```
 
+Windows 上 uv 不在 PATH 時，改用虛擬環境的 Python 直接執行，例如 `.venv\Scripts\python.exe scripts\stages.py next`。中文輸出亂碼時加 `-X utf8`，例如 `.venv\Scripts\python.exe -X utf8 scripts\stages.py next`。
+
 ## 使用
 
 把自有來源檔放入 `raw/`（此目錄預設不進版控），例如：
@@ -45,9 +47,9 @@ uv run scripts/stages.py status
 uv run scripts/stages.py next
 ```
 
-來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief。
+來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。
 
-匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，閱讀子代理固定三輪完成一批。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定未解或部分回收伏筆的實體強制保留在清單內。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
 
 後續批次、分篇、篇章分析與合併：
 

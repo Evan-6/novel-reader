@@ -443,7 +443,18 @@ def verify(i, release=False, ack=(), fix=False):
         p["L1_5"] = "pending"
         p["L3"] = "stale" if p["L3"] == "verified" else "pending"
         publish(changes, p)
-    print("published" if release else "checked", i, len(found), "quotes")
+    print(
+        "published" if release else "checked",
+        i,
+        len(found),
+        "quotes",
+        "delta",
+        len(delta),
+        "entities",
+        sum(1 for x in delta if x["record_type"] == "entity"),
+        "threads",
+        sum(1 for x in delta if x["record_type"] == "foreshadowing"),
+    )
     return warnings
 
 
