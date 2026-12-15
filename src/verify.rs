@@ -540,6 +540,7 @@ pub struct ExitEntry {
     pub chapter: i64,
     pub kind: String,
     pub permanent: bool,
+    pub stage_leaving: bool,
     pub line: usize,
 }
 
@@ -622,6 +623,18 @@ pub fn parse_exit_section(
         )?;
         let chapter = chapter.unwrap_or_default();
         let permanent = body.contains("永久退場");
+        let stage_leaving = [
+            "閉關",
+            "囚禁",
+            "遠行",
+            "長眠",
+            "沉睡",
+            "被困",
+            "遠赴",
+            "離開當前",
+        ]
+        .iter()
+        .any(|k| body.contains(k));
         let kind = if ["死亡", "陣亡", "身亡", "喪命"]
             .iter()
             .any(|k| body.contains(k))
@@ -646,6 +659,7 @@ pub fn parse_exit_section(
                 chapter,
                 kind: kind.to_string(),
                 permanent,
+                stage_leaving,
                 line: *line_no,
             });
         }
@@ -1030,6 +1044,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
         let required: &[&str] = match entry.kind.as_str() {
             "死亡" => &["dead"],
             "退場" if entry.permanent => &["inactive", "dead"],
+            "去向決定" if entry.stage_leaving => &["inactive", "active"],
             _ => continue,
         };
         let updated = delta.iter().any(|x| {
