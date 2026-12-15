@@ -23,44 +23,39 @@
 
 ## 安裝
 
-需要 Python 3.12 以上與 [uv](https://docs.astral.sh/uv/)。
+需要 Rust stable（Edition 2024）。單一執行檔，零外部執行期依賴，OpenCC 字典內嵌。
 
 ```powershell
-uv sync --locked
+cargo build --release
 ```
 
-Windows 若無法寫入預設快取：
-
-```powershell
-$env:UV_CACHE_DIR = Join-Path $PWD '.uv-cache'
-```
-
-Windows 上 uv 不在 PATH 時，改用虛擬環境的 Python 直接執行，例如 `.venv\Scripts\python.exe scripts\stages.py next`。中文輸出亂碼時加 `-X utf8`，例如 `.venv\Scripts\python.exe -X utf8 scripts\stages.py next`。
+產出 `target/release/novel-reader`（Windows 為 `novel-reader.exe`）。書目錄以 `--book <DIR>` 指定，或在書目錄內執行。
 
 ## 使用
 
 把自有來源檔放入 `raw/`（此目錄預設不進版控），例如：
 
 ```powershell
-uv run scripts/preprocess.py raw/book.txt --encoding gb18030 --limit 300
-uv run scripts/stages.py status
-uv run scripts/stages.py next
+novel-reader preprocess raw/book.txt --encoding gb18030 --limit 300
+# 來源檔也可寫 --input raw/book.txt，兩者都給時以 --input 為準
+novel-reader stages status
+novel-reader stages next
 ```
 
-來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。連載來源更新變長時，直接餵入更新後的完整原文檔，用相同編碼與 `--exclude-title` 參數加 `--append` 增量追加，驗證前段一致後跳過舊章，只切新增章節並延伸 manifest 與 progress，新批次接在既有批次之後且為 pending。已 verified 的尾批即使不滿批也不重切，新章一律開新批次。不動已驗收切片、index、recap 與既有進度狀態。追加前會逐章核對新來源前段的章號、標題、正文標記、座標與閱讀本雜湊，前段不一致就拒絕，須改用獨立目錄或在無驗收時用 `--force`。
+來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`novel-reader stages next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。連載來源更新變長時，直接餵入更新後的完整原文檔，用相同編碼與 `--exclude-title` 參數加 `--append` 增量追加，驗證前段一致後跳過舊章，只切新增章節並延伸 manifest 與 progress，新批次接在既有批次之後且為 pending。已 verified 的尾批即使不滿批也不重切，新章一律開新批次。不動已驗收切片、index、recap 與既有進度狀態。追加前會逐章核對新來源前段的章號、標題、正文標記、座標與閱讀本雜湊，前段不一致就拒絕，須改用獨立目錄或在無驗收時用 `--force`。
 
-匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定活躍未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與活躍未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定活躍伏筆與最近更新者。未解或部分回收伏筆的最新紀錄距離派發起始章超過 300 章（約 15 批，門檻常數 MEMORY_THREAD_DORMANT_CHAPTERS）即視為休眠伏筆，不佔完整卡片配額，也不列清單進記憶包，末尾只留一行統計。組裝記憶包時以本批原文掃描休眠實體名稱與別名，命中者自動喚醒納入卡片，其綁定的休眠伏筆連帶喚醒，喚醒者優先序最高但仍受 80 張上限約束。其餘休眠伏筆靠 lookup 按需查詢。綁定實體不再強制保留，除非同時綁定活躍伏筆、在 rolling state Active 或本批命中喚醒。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。recap 使用規範：L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。recap 全量僅供 L1.5 分篇與人工回顧，分段摘要只按區間取對應 recap 段落，不全量載入。
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定活躍未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與活躍未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定活躍伏筆與最近更新者。未解或部分回收伏筆的最新紀錄距離派發起始章超過 300 章（約 15 批，門檻常數 MEMORY_THREAD_DORMANT_CHAPTERS）即視為休眠伏筆，不佔完整卡片配額，也不列清單進記憶包，末尾只留一行統計。組裝記憶包時以本批原文掃描休眠實體名稱與別名，命中者自動喚醒納入卡片，其綁定的休眠伏筆連帶喚醒，喚醒者優先序最高但仍受 80 張上限約束。其餘休眠伏筆靠 lookup 按需查詢。綁定實體不再強制保留，除非同時綁定活躍伏筆、在 rolling state Active 或本批命中喚醒。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `novel-reader stages recap` 從既有切片重建。recap 使用規範：L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。recap 全量僅供 L1.5 分篇與人工回顧，分段摘要只按區間取對應 recap 段落，不全量載入。
 
 後續批次、分篇、篇章分析與合併：
 
 ```powershell
-uv run scripts/verify_batch.py 1 --selfcheck
-uv run scripts/verify_batch.py 1 --fix --publish
-uv run scripts/stages.py window
-uv run scripts/stages.py arcs
-uv run scripts/stages.py packet 1
-uv run scripts/stages.py finish 1
-uv run scripts/stages.py merge
+novel-reader verify 1 --selfcheck
+novel-reader verify --batch 1 --fix --publish
+novel-reader stages window
+novel-reader stages arcs
+novel-reader stages packet 1
+novel-reader stages finish 1
+novel-reader stages merge
 ```
 
 `--selfcheck` 與 `--fix` 會先自動修正機械錯誤再驗證，包含實體類別與名稱漂移、伏筆狀態未同步、關聯實體章號順序。無法自動修正的錯誤會印出具體修正指示。
@@ -68,9 +63,9 @@ uv run scripts/stages.py merge
 內建調度狀態機讓外部 runner 只需迴圈呼叫，輸出含下一個動作、讀寫檔清單、命令與子代理 brief。verify 失敗時把錯誤訊息以 `--failed` 傳回，下一步會是修復動作。
 
 ```powershell
-uv run scripts/orchestrate.py next
-uv run scripts/orchestrate.py next --failed "驗證錯誤訊息"
-uv run scripts/spotcheck.py --seed 0 --count 3
+novel-reader orchestrate
+novel-reader orchestrate --failed "驗證錯誤訊息"
+novel-reader spotcheck --seed 0 --count 3
 ```
 
 spotcheck 以固定種子從已驗收批次抽樣，產出 staging/spotcheck_packet.json 供複核子代理核對骨架與章節內容是否相符，抽樣結果可重現。
@@ -78,9 +73,9 @@ spotcheck 以固定種子從已驗收批次抽樣，產出 staging/spotcheck_pac
 分段劇情摘要先產出切段計畫，再依 prompts/summary.md 由子代理逐段生成，最後逐段驗證字數。計畫只涵蓋已驗收批次的正文章節，未驗收範圍不納入。最後一段正文章數不足時，目標字數按比例縮小。
 
 ```powershell
-uv run scripts/summary.py plan
-uv run scripts/summary.py plan --chapters-per-segment 20 --words-per-segment 800 --tolerance 0.1
-uv run scripts/summary.py check
+novel-reader summary plan
+novel-reader summary plan --chapters-per-segment 20 --words-per-segment 800 --tolerance 0.1
+novel-reader summary check
 ```
 
 plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要生成只取對應區間的 recap 段落，不全量載入 recap。摘要寫入 accepted/summary.md，每段標題為「## Ch. 起-訖」。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
@@ -88,17 +83,30 @@ plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、�
 局部檢索與引文定位：
 
 ```powershell
-uv run scripts/lookup.py range raw/book.txt 1 5 --encoding gb18030
-uv run scripts/lookup.py quote raw/book.txt 1 "閱讀版原句" --encoding gb18030
-uv run scripts/lookup.py entity 角色名稱或別名
+novel-reader lookup range raw/book.txt 1 5 --encoding gb18030
+novel-reader lookup quote raw/book.txt 1 "閱讀版原句" --encoding gb18030
+novel-reader lookup entity 角色名稱或別名
 ```
 
 entity 查詢回傳 canonical 最新紀錄、首次出現章號、全部別名與歷史狀態變化。查不到會列出相近名稱候選。
 
+輔助命令：
+
+```powershell
+novel-reader recover
+novel-reader stages search 1 100 關鍵字
+novel-reader stages bounded 1 100
+novel-reader lookup supplement 1
+```
+
+`recover` 套用未完成的 `.transaction` 發布交易。有 `.transaction` 時其他命令會拒絕執行，先跑 `recover`。`stages search` 在界內章節逐行搜尋關鍵字，輸出章號與命中行。`stages bounded` 組裝界內素材，已驗收完整批次給切片，其餘區間列入 reread，index 與引文只取界內，跨界引文去除語意欄位。`lookup supplement <ARC>` 驗證並發布 staging/extra.jsonl 的補引文，限 1 到 5 則且須在本篇範圍內。
+
 ## 測試
 
 ```powershell
-uv run --locked python -m unittest discover -s tests
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
 ## 文件

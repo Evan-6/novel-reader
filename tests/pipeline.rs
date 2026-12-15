@@ -1,0 +1,240 @@
+//! 整合測試：以小型 fixture 書跑完整管線，對齊 Python 版行為。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_novel-reader"))
+}
+
+fn run(book: &Path, args: &[&str]) -> Output {
+    Command::new(bin())
+        .arg("--book")
+        .arg(book)
+        .args(args)
+        .output()
+        .expect("執行 novel-reader 失敗")
+}
+
+fn run_ok(book: &Path, args: &[&str]) -> String {
+    let out = run(book, args);
+    assert!(
+        out.status.success(),
+        "命令 {args:?} 失敗：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn write(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+fn fixture_book() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = String::from("\u{feff}");
+    for n in 1..=34 {
+        let number = if n == 2 { 1 } else { n };
+        raw.push_str(&format!(
+            "第{number}章 標題{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\nPS:公告\r\n***\r\n"
+        ));
+        if n == 34 {
+            raw.push_str("阿明小方阿明小方阿明後文機密\r\n");
+        }
+    }
+    write(&dir.path().join("raw/a.txt"), &raw);
+    dir
+}
+
+const EMPTY_STATE: &str = "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n";
+
+fn stage_batch(book: &Path, batch: usize, start: usize, end: usize) {
+    let fields = [
+        "表層劇情骨架",
+        "篇章斷點訊號",
+        "母題變異（Delta）",
+        "鏡像與立場碰撞",
+        "網文手藝與長線回扣",
+        "關鍵原文引證",
+        "本批退場與去向",
+        "疑點與反證",
+    ];
+    let mut report = format!("### [Batch {batch:03} | Ch. {start} - {end} | 測試]\n");
+    for field in fields {
+        report.push_str(&format!("- **{field}**："));
+        if field == "關鍵原文引證" {
+            report.push('\n');
+            for quote in ["「風起了……」", "燈亮了。😀", "回家吧。"] {
+                report.push_str(&format!(
+                    "  - 「{quote}」（Ch. {start}｜說話者：旁白｜語境：正常｜用途：映照）\n"
+                ));
+            }
+        } else if field == "本批退場與去向" {
+            report.push_str("無\n");
+        } else {
+            report.push_str("[FACT] 事件\n");
+        }
+    }
+    write(
+        &book.join(format!("staging/L1_batch_{batch:03}.md")),
+        &report,
+    );
+    let state = if batch == 1 {
+        EMPTY_STATE.replace("# Threads", "- E001 方明入城\n# Threads\n- F001 [未解] 燈")
+    } else {
+        EMPTY_STATE.to_string()
+    };
+    write(&book.join("staging/rolling_state.next.md"), &state);
+    let delta = if batch == 1 {
+        concat!(
+            "{\"record_type\":\"entity\",\"id\":\"E001\",\"name\":\"方明\",\"aliases\":[\"小方\",\"阿明\"],\"category\":\"character\",\"status\":\"active\",\"chapter\":1,\"note\":\"入城\"}\n",
+            "{\"record_type\":\"foreshadowing\",\"id\":\"F001\",\"title\":\"燈\",\"status\":\"未解\",\"chapter\":1,\"related_entities\":[\"E001\"],\"note\":\"來歷\"}\n"
+        )
+        .to_string()
+    } else {
+        concat!(
+            "{\"record_type\":\"entity\",\"id\":\"E001\",\"name\":\"方明\",\"aliases\":[\"未來別名\"],\"category\":\"character\",\"status\":\"active\",\"chapter\":34,\"note\":\"歸來\"}\n",
+            "{\"record_type\":\"foreshadowing\",\"id\":\"F001\",\"title\":\"燈\",\"status\":\"已解\",\"chapter\":34,\"related_entities\":[\"E001\"],\"note\":\"揭曉\"}\n"
+        )
+        .to_string()
+    };
+    write(&book.join("staging/index_delta.jsonl"), &delta);
+}
+
+#[test]
+fn pipeline_end_to_end() {
+    let dir = fixture_book();
+    let book = dir.path();
+    let out = run_ok(book, &["preprocess", "raw/a.txt"]);
+    assert!(out.contains("34 chapters"), "{out}");
+    assert!(out.contains("2 batches"), "{out}");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["chapters"].as_array().unwrap().len(), 34);
+    assert_eq!(manifest["batches"].as_array().unwrap().len(), 2);
+
+    // Batch 1 驗證發布，章號範圍取 manifest 實際分批
+    let b1 = &manifest["batches"][0];
+    let (s1, e1) = (
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    stage_batch(book, 1, s1, e1);
+    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
+    assert!(out.contains("checked"), "{out}");
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    assert!(book.join("accepted/L1_slices/L1_batch_001.md").exists());
+
+    // dispatch 記憶包
+    let out = run_ok(book, &["stages", "next"]);
+    assert!(out.contains("memory_pack"), "{out}");
+    let pack = std::fs::read_to_string(book.join("staging/memory_pack.md")).unwrap();
+    assert!(pack.contains("E001 方明"), "{pack}");
+    assert!(pack.contains("F001"), "{pack}");
+
+    // Batch 2
+    let b2 = &manifest["batches"][1];
+    stage_batch(
+        book,
+        2,
+        b2["start"].as_u64().unwrap() as usize,
+        b2["end"].as_u64().unwrap() as usize,
+    );
+    run_ok(
+        book,
+        &["verify", "2", "--fix", "--publish", "--ack", "E001"],
+    );
+    let out = run_ok(book, &["stages", "status"]);
+    assert!(out.contains("\"verified_through\": 34"), "{out}");
+
+    // 分段摘要 plan 與 check
+    let out = run_ok(book, &["summary", "plan"]);
+    assert!(out.contains("4 段"), "{out}");
+    let mut summary = String::new();
+    for (start, end, words) in [(1, 10, 500), (11, 20, 500), (21, 30, 500), (31, 34, 200)] {
+        summary.push_str(&format!("## Ch. {start}-{end}\n{}\n\n", "字".repeat(words)));
+    }
+    write(&book.join("accepted/summary.md"), &summary);
+    let out = run(book, &["summary", "check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 字數超標 exit code 非零
+    write(
+        &book.join("accepted/summary.md"),
+        &summary.replace(&"字".repeat(500), &"字".repeat(900)),
+    );
+    let out = run(book, &["summary", "check"]);
+    assert!(!out.status.success());
+
+    // lookup entity
+    let out = run_ok(book, &["lookup", "entity", "阿明"]);
+    assert!(out.contains("方明"), "{out}");
+
+    // spotcheck 可重現
+    run_ok(book, &["spotcheck", "--seed", "0", "--count", "1"]);
+    assert!(book.join("staging/spotcheck_packet.json").exists());
+
+    // orchestrate
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("action"), "{out}");
+}
+
+#[test]
+fn force_and_append() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt", "--limit", "20"]);
+    // 無驗收時 --force 可改範圍重匯入
+    run_ok(book, &["preprocess", "raw/a.txt", "--force"]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["chapters"].as_array().unwrap().len(), 34);
+
+    // append 完整新檔加 5 章
+    let mut raw = std::fs::read_to_string(book.join("raw/a.txt")).unwrap();
+    for n in 35..=39 {
+        raw.push_str(&format!(
+            "第{n}章 標題{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\n"
+        ));
+    }
+    write(&book.join("raw/a.txt"), &raw);
+    let out = run_ok(book, &["preprocess", "raw/a.txt", "--append"]);
+    assert!(out.contains("新增 5 章"), "{out}");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["chapters"].as_array().unwrap().len(), 39);
+}
+
+#[test]
+fn exit_section_and_mention_warning() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    stage_batch(book, 1, 1, 23);
+    // 退場節寫死亡但 delta 無狀態更新，應警告
+    let slice = book.join("staging/L1_batch_001.md");
+    let text = std::fs::read_to_string(&slice).unwrap().replace(
+        "- **本批退場與去向**：無",
+        "- **本批退場與去向**：E001 方明 Ch. 5 死亡",
+    );
+    write(&slice, &text);
+    let out = run(book, &["verify", "1", "--fix", "--publish"]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("WARNING") || !out.status.success(),
+        "{combined}"
+    );
+}

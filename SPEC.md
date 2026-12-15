@@ -1,10 +1,10 @@
-# novel-reader 框架規格
+# novel-reader 框架規格（Rust 版）
 
-版本基準：commit `8414305`（2026-12-15）。本文件是完整規格，README 是使用說明，RESUME 是續讀入口，SKILL 是調度操作流程，三者與本規格衝突時以本規格為準並應修正文件。
+版本基準：Rust 重寫版規格（對齊原 Python 版 commit `8414305` 並納入 5.4／5.5 與跨模組對齊）。本文件是完整規格，README 是使用說明，RESUME 是續讀入口，SKILL 是調度操作流程，三者與本規格衝突時以本規格為準並應修正文件。
 
 ## 1. 定位與取捨
 
-novel-reader 是長篇中文小說的可查證分析管線。核心取捨是速度讓給一致性：逐批串行閱讀加程式驗證，換取實體 ID 連貫、劇透邊界可控、每項結論可回溯原文章號與引文。
+novel-reader 是長篇中文小說的可查證分析管線，實作為單一可執行檔 CLI（`novel-reader`）。核心取捨是速度讓給一致性：逐批串行閱讀加確定性程式驗證，換取實體 ID 連貫、劇透邊界可控、每項結論可回溯原文章號與引文。
 
 已知代價：
 
@@ -18,58 +18,80 @@ novel-reader 是長篇中文小說的可查證分析管線。核心取捨是速�
 
 ```text
 原文檔
-  -> preprocess 切章分批
-  -> L1 逐批閱讀、驗證、發布
-  -> 分段劇情摘要（正式產出）
+  -> novel-reader preprocess 切章分批
+  -> L1 逐批閱讀、verify 驗證、發布
+  -> novel-reader summary 分段劇情摘要（正式產出）
   -> L1.5 分篇
   -> L2 逐篇分析
   -> L3 merge 總檔與界內問答
 ```
 
-每本書一個獨立工作目錄。repo 只含工具、提示模板、測試與文件，不含小說正文與分析成果。
+每本書一個獨立工作目錄（透過 `--book <DIR>` 或在書目錄內執行）。repo 只含 Rust 原始碼、提示模板、測試與文件，不含小說正文與分析成果。
 
 ## 3. 目錄與檔案契約
 
+### 3.1 專案原始碼結構（Repo）
+
+```text
+Cargo.toml                    單一 crate 或 workspace，產出二進位檔 novel-reader
+src/
+  main.rs                     CLI 入口（clap subcommands）
+  schema.rs                   serde 強型別契約（Manifest, Progress, EntityRecord, ForeshadowingRecord, QuoteRecord, SummaryPlan）
+  text.rs                     編碼解碼（encoding_rs）、OpenCC s2t 轉換、CJK 計數、共用泛稱黑名單
+  preprocess.rs               切章、來源異常檢測、--force 與 --append
+  memory.rs                   記憶包組裝、冷卻降權、aho-corasick 關鍵字喚醒
+  verify.rs                   切片格式、引文座標核對、--selfcheck、--fix、提及交叉檢查、退場連動
+  stages.rs                   status、next、window、arcs、packet、finish、merge、recap 重建
+  orchestrate.rs              調度狀態機與動態分段 brief 生成
+  summary.rs                  分段摘要 plan 與 check
+  lookup.rs                   range、quote、entity 檢索
+  spotcheck.rs                固定種子（StdRng）抽樣與複核包產出
+prompts/                      子代理提示模板
+tests/                        整合測試（含 fixture）
+```
+
+### 3.2 書籍工作目錄結構（Book Workspace）
+
 ```text
 raw/book.txt                  使用者提供的來源檔，不進版控
-batches/batch_XXX.txt         切批後的閱讀本，繁體轉換後文本
-chapters/                     切章產物
-state/manifest.json           章節與批次清單，含正文標記與座標
+batches/batch_XXX.txt         切批後的閱讀本，繁體轉換後文本（UTF-8）
+chapters/                     切章產物（UTF-8）
+state/manifest.json           章節與批次清單，含正文標記、座標與雜湊
 state/source_report.json      來源異常報告
 state/rolling_state.md        短期工作記憶，局勢總覽與未解線索
-state/recap.md               每批骨架追加的連貫回顧
+state/recap.md                每批骨架追加的連貫回顧
 progress.json                 唯一進度依據，批次狀態機
 index/entities.jsonl          實體永久索引，append-only
 index/foreshadowing.jsonl     伏筆永久索引，append-only
-index/quotes.jsonl            引文索引
+index/quotes.jsonl            引文索引，append-only
 accepted/L1_slices/           已驗收 L1 切片
 accepted/summary.md           分段劇情摘要產出
 accepted/L2_arcs/             L2 篇章分析
 accepted/L3_master/           L3 總檔
 staging/                      未發布候選檔，含 memory_pack.md 與 summary_plan.json
-scripts/                      全部程式邏輯
-prompts/                      子代理提示模板
 ```
 
 契約原則：
 
-- `progress.json` 是唯一進度依據。批次狀態只有 pending 與 verified，已驗收不可回退。
-- index 是 append-only 事件紀錄。實體與伏筆的最新狀態取最後一筆，不修改歷史紀錄。
-- staging 是候選區。未經驗證發布的內容不算產出，重跑可覆蓋。
-- 章號一律指輸入順序的規範章號。來源重號、缺號、宣傳章造成的偏移記錄在 source_report，不自行補寫缺失內容。
+- `progress.json` 是唯一進度依據。批次狀態只有 `pending` 與 `verified`（強型別 enum），已驗收不可回退。
+- `index/*.jsonl` 是 append-only 事件紀錄。實體與伏筆的最新狀態取最後一筆，不修改歷史紀錄；所有讀寫皆透過 `serde_json` 強型別反序列化驗證。
+- `staging/` 是候選區。未經驗證發布的內容不算產出，重跑可覆蓋。
+- 章號一律指輸入順序的規範章號（`u32`，1-based）。來源重號、缺號、宣傳章造成的偏移記錄在 `source_report.json`，不自行補寫缺失內容。
+- 狀態與索引寫入一律採**原子寫入（write temp + rename）**，避免中斷造成 JSON 損毀。
 
-## 4. preprocess 匯入
+## 4. `preprocess` 匯入
 
-輸入：來源 TXT 與編碼，常用 gb18030。
+命令：`novel-reader preprocess [--input <PATH> | <PATH>] [--encoding gb18030] [--exclude-title <REGEX>] [--story-limit <N>] [--force | --append]`。來源檔同時支援位置參數與 `--input` 兩種寫法，兩者都給時以 `--input` 為準。
 
 行為：
 
-- 切章並以 OpenCC s2t 產生繁體閱讀本。轉換長度變動時停止，避免座標錯位。
+- 以 `encoding_rs` 解碼來源 TXT（預設支援 UTF-8 / GB18030 自動或指定解碼）。
+- 切章並以純 Rust OpenCC `s2t` 產生繁體閱讀本。**長度不變守衛**：逐章檢查轉換前後 Unicode scalar count（`chars().count()`），若發生長度變動則立即回傳錯誤停止，確保 `raw/` 與閱讀本座標 1:1 對齊。
 - 非正文章節以 `--exclude-title` 正則標記。空章自動標記非正文並記錄。`--story-limit` 以正文章數計上限，非正文不計入。
-- 每批約 20 章、約 4.5 萬字。批次範圍與章節座標寫入 manifest。
-- 產出 source_report：非正文章節、重號、缺號或跳號、異常短章、空章、批次篇幅例外。終端印異常摘要。
-- 範圍守衛：來源或範圍變更時預設拒絕重匯入。`--force` 僅在無已驗收批次時允許清除重匯入，有已驗收直接拒絕。清除在來源解析成功後才執行，解析失敗不刪舊資料。
-- `--append` 連載增量追加：直接餵入更新後的完整原文檔，逐章核對前段章號、標題、正文標記、座標與閱讀本雜湊，一致才跳過舊章，只切新章開新批次接在既有批次之後。已 verified 尾批即使不滿批也不重切。前段不一致拒絕並提示獨立目錄或無驗收時 `--force`。`--append` 與 `--force` 不可同時使用。
+- 每批約 20 章、約 4.5 萬字。批次範圍、章節座標與每章 SHA-256 雜湊寫入 `state/manifest.json`。
+- 產出 `state/source_report.json`：非正文章節、重號、缺號或跳號、異常短章、空章、批次篇幅例外。終端印異常摘要。
+- 範圍守衛：來源或範圍變更時預設拒絕重匯入。`--force` 僅在無已驗收批次時允許清除重匯入，有已驗收直接拒絕。清除在來源解析與驗證成功後才執行，解析失敗不刪舊資料。
+- `--append` 連載增量追加：直接餵入更新後的完整原文檔，逐章核對前段章號、標題、正文標記、座標與閱讀本雜湊，完全一致才跳過舊章，只切新章開新批次接在既有批次之後。已 `verified` 尾批即使不滿批也不重切。前段不一致拒絕並提示獨立目錄或無驗收時 `--force`。`--append` 與 `--force` 互斥（由 `clap` 參數群組強制約束）。
 
 ## 5. L1 逐批閱讀
 
@@ -77,7 +99,7 @@ prompts/                      子代理提示模板
 
 - 串行逐批，同一時間只處理一批，不可並行發布。
 - 每批一名閱讀子代理加一名驗證者。驗證失敗退回閱讀子代理修正，最多三輪，仍失敗停批回報。
-- 閱讀子代理固定三輪：第一輪平行讀入 prompt、rolling state、記憶包與 batch 全文分段，第二輪一次寫完三個 staging 檔，第三輪跑自檢並修正機械錯誤。禁止逐章重讀 batch，禁止整份 grep index。
+- 閱讀子代理固定三輪：第一輪平行讀入 prompt、rolling state、記憶包與 batch 全文分段，第二輪一次寫完三個 staging 檔，第三輪跑 `novel-reader verify --selfcheck` 並修正機械錯誤。禁止逐章重讀 batch，禁止整份 grep index。
 - batch 讀取分段依實際行數動態生成，每段 40 行，offset 依序覆蓋全部行數，解決讀檔截斷。
 - 劇透上限為本批末章。不得用先驗知識或後文資訊補劇情，不得用後文別名或命運回填前文。
 
@@ -97,44 +119,46 @@ prompts/                      子代理提示模板
 
 三層記憶，真相來源只有一層：
 
-- 永久索引 index：實體與伏筆的 append-only 事件紀錄，是 Single Source of Truth。
-- 派發記憶包 staging/memory_pack.md：派發時由程式從 index 自動組裝，標題帶批號。實體卡與伏筆卡各上限 80 張，每卡一行，含 ID、名稱、別名、類別、狀態、首見章、最新章與備註。子代理發現批號不一致或檔案不存在時，先重跑派發重新組裝。
-- rolling state：只留局勢總覽、未解線索與本批關鍵變化，目標 7 KiB 內，硬限 8192 bytes。人物狀態細節靠 index 與記憶包，不在 state 重複維護。
+- 永久索引 `index/`：實體與伏筆的 append-only 事件紀錄，是 Single Source of Truth。
+- 派發記憶包 `staging/memory_pack.md`：派發時由程式從 index 自動組裝，標題帶批號。實體卡與伏筆卡各上限 80 張，每卡一行，含 ID、名稱、別名、類別、狀態、首見章、最新章與備註。子代理發現批號不一致或檔案不存在時，先重跑派發重新組裝。
+- `state/rolling_state.md`：只留局勢總覽、未解線索與本批關鍵變化，目標 7 KiB 內，硬限 8192 bytes。人物狀態細節靠 index 與記憶包，不在 state 重複維護。
 
 記憶包組裝規則：
 
-- active_entities 由 rolling state Active 區段與綁定活躍伏筆的實體聯集派生。
+- `active_entities` 由 rolling state Active 區段與綁定活躍伏筆的實體聯集派生。
 - 綁定未解或部分回收伏筆的實體強制保留優先序。
 - 冷卻降權：未解或部分回收伏筆最新紀錄距離派發起始章超過 300 章視為休眠，不佔完整卡片配額，記憶包末尾只留一行統計。休眠綁定實體不享有強制保留。
-- 關鍵字喚醒：組裝前掃本批原文，休眠實體名稱或別名命中即喚醒實體卡，綁定休眠伏筆連帶喚醒，優先序最高，仍受 80 張上限。別名只掃長度至少 2 字者。原文內容不寫進記憶包。
-- 超過上限時省略數量註明在記憶包末尾，子代理可用 lookup 按需補查。省略是明示降級，不是靜默丟失。
+- 關鍵字喚醒：組裝前以 `aho-corasick` 單趟掃描本批原文，休眠實體名稱或別名命中即喚醒實體卡，綁定休眠伏筆連帶喚醒，優先序最高，仍受 80 張上限。別名過濾規則與 5.4 **共用同一份泛稱黑名單**（排除長度 < 2 字者及稱謂泛稱詞，避免誤喚醒排擠配額）。原文內容不寫進記憶包。
+- 超過上限時省略數量註明在記憶包末尾，子代理可用 `novel-reader lookup` 按需補查。省略是明示降級，不是靜默丟失。
 
 ### 5.4 驗證與品管
 
+命令：`novel-reader verify [--batch <N> | <N>] [--selfcheck] [--fix] [--ack <REASON>]`。批號同時支援位置參數與 `--batch` 兩種寫法，兩者都給時以 `--batch` 為準。
+
 雙層品管：
 
-- 機械層 verify_batch.py：驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。`--selfcheck` 供閱讀子代理自檢，`--fix` 自動修正機械錯誤，包含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
-- 警告層 WARNING：提及警告與同名新實體警告由驗證者判斷，確認後以 `--ack` 發布。退場、死亡、決裂、話別、託付必須補記才可確認。
-- 語意層 spotcheck.py：固定種子 deterministic 抽樣已驗收批次，產出複核包，複核子代理核對骨架與原文是否相符。抽樣結果可重現。
-- 子代理回報必須附 verify 原始輸出，調度者以 verify 輸出為準，不採信自報統計。verify 成功輸出含統計摘要供比對。
+- 機械層 `verify`：驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。`--selfcheck` 供閱讀子代理自檢，`--fix` 自動修正機械錯誤（包含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序）。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
+- 警告層 `WARNING`：提及警告、同名新實體警告與退場狀態漏更新警告由驗證者判斷，確認後以 `--ack` 發布。退場、死亡、決裂、話別、託付必須補記才可確認。
+- 語意層 `novel-reader spotcheck`：固定種子（`StdRng::seed_from_u64`）deterministic 抽樣已驗收批次，產出複核包，複核子代理核對骨架與原文是否相符。抽樣結果可重現。
+- 子代理回報必須附 `verify` 原始輸出，調度者以 `verify` 輸出為準，不採信自報統計。`verify` 成功輸出含統計摘要供比對。
 
-實體提及交叉檢查（待實作，規格已定）：
+實體提及交叉檢查：
 
-- verify 掃本批原文，比對 index 已知實體名稱與別名。
+- `verify` 以 `aho-corasick` 掃描本批原文，比對 index 已知實體名稱與別名。
 - 觸發門檻：本批出現 3 次以上，或出現在章節標題。
-- 過濾單字別名與泛稱別名，泛稱清單含大哥、師傅、前輩、老師、長老、宗主等稱謂詞。
-- 命中但切片與 delta 均未提及，產出 WARNING 附實體 ID、名稱、出現次數與章號，只警告不擋發布。
+- 共用泛稱黑名單（與 5.3 一致）：過濾單字別名與稱謂泛稱詞（大哥、師傅、前輩、老師、長老、宗主等）。
+- 命中但切片與 delta 均未提及，產出 `WARNING` 附實體 ID、名稱、出現次數與章號，只警告不擋發布。
 
-### 5.5 本批退場與去向（待實作，規格已定）
+### 5.5 本批退場與去向
 
-- 切片固定一節「本批退場與去向」，逐人一行，含實體 ID、章號、類型。類型包含死亡、退場、去向決定、重傷。沒有退場明寫無。
-- verify 檢查該節存在、每行有實體 ID 與章號、ID 存在於 index 或本批 delta。
-- 連動 index delta：該節列出的死亡或永久退場角色，delta 必須有對應狀態更新，漏更新產出 WARNING。
+- 切片固定一節「本批退場與去向」，逐人一行，含實體 ID、章號、類型。類型 enum 包含 `死亡`、`退場`、`去向決定`、`重傷`。沒有退場明寫「無」。
+- `verify` 檢查該節存在、每行有合法實體 ID 與章號、ID 存在於 index 或本批 delta。
+- 連動 index delta：該節列出的 `死亡` 或永久 `退場` 角色，delta 必須有對應狀態更新，漏更新產出 `WARNING`。Prompt 模板同時提醒：`重傷` 與 `去向決定` 應優先更新 `delta.note`，避免記憶包狀態過時。
 - 舊切片不回溯驗證，只驗新批。
 
 ### 5.6 recap 使用規範
 
-- 每批發布時把批號、章號範圍、標題與骨架追加到 state/recap.md，納入 publish transaction。舊書目錄可用 stages.py recap 從既有切片重建。
+- 每批發布時把批號、章號範圍、標題與骨架追加到 `state/recap.md`，納入 publish transaction。舊書目錄可用 `novel-reader stages recap` 從既有切片重建。
 - L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。
 - recap 全量僅供 L1.5 分篇與人工回顧。分段摘要按區間取對應段落，不全量載入。
 
@@ -143,42 +167,48 @@ prompts/                      子代理提示模板
 正式產出階段，解決 L1 太碎與 L2 偏文學批評之間缺少純劇情回顧的斷層。
 
 - 規格：每 X 章 Y 字，預設每 10 章 500 字，密度約每章 50 字，壓縮比約 60 比 1。
-- `summary.py plan`：參數 chapters-per-segment、words-per-segment、tolerance，預設 10、500、0.1。只涵蓋已驗收批次覆蓋的正文章節，依正文章數切段，尾段不足時目標字數按比例縮小。產出 staging/summary_plan.json，每段含段號、章號起訖、正文章數、目標字數、上下限與涵蓋批次。
-- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段標題格式為「## Ch. 起-訖」。
-- `summary.py check`：逐段計漢字數，只計 CJK 統一表意文字，與 plan 對照段數、章號範圍與容差。超出容差以非零 exit code 報錯，生成迴圈靠它壓縮或補細節到容差內。
-- 產出 accepted/summary.md。總量隨書長自然放大，不做全書固定字數壓縮。
+- `novel-reader summary plan`：參數 `--chapters-per-segment`、`--words-per-segment`、`--tolerance`，預設 10、500、0.1。只涵蓋已驗收批次覆蓋的正文章節，依正文章數切段，尾段不足時目標字數按比例縮小。產出 `staging/summary_plan.json`，每段含段號、章號起訖、正文章數、目標字數、上下限與涵蓋批次。
+- 連載追加銜接規則：`--append` 追加新章並重跑 `summary plan` 時，**僅將先前不滿段的舊尾段標記為需重寫（併入新滿段）**，其餘已滿段的舊摘要段落鎖定不動。
+- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段標題格式為 `## Ch. 起-訖`。
+- `novel-reader summary check`：逐段計漢字數（只計 CJK Unified Ideographs 區段），與 plan 對照段數、章號範圍與容差。超出容差以非零 exit code 報錯，生成迴圈靠它壓縮或補細節到容差內。
+- 產出 `accepted/summary.md`。總量隨書長自然放大，不做全書固定字數壓縮。
 
 ## 7. L1.5、L2、L3
 
-- L1.5 分篇：只依 L1 切片與斷點訊號分篇，區分 final 與 provisional，連續覆蓋全書章號。
-- L2 逐篇分析：每篇五節，局勢演進、主題辯證、人物鏡像對照、母題演化、精選原文庫。交界段先補讀界內原文再寫，引文經 finish 從原文複驗填入。
+- L1.5 分篇：只依 L1 切片與斷點訊號分篇，區分 `final` 與 `provisional`，連續覆蓋全書章號。
+- L2 逐篇分析：每篇五節，局勢演進、主題辯證、人物鏡像對照、母題演化、精選原文庫。交界段先補讀界內原文再寫，引文經 `stages finish` 從原文複驗填入。
 - L2.5 跨篇專題按需執行。
-- L3 是 merge 產出總檔後的界內問答能力，不是獨立生產階段。回答須附篇名、章號與引文證據，區分文本事實、轉述、推論與假說。有閱讀上限時只使用界內資料。
+- L3 是 `stages merge` 產出總檔後的界內問答能力，不是獨立生產階段。回答須附篇名、章號與引文證據，區分文本事實、轉述、推論與假說。有閱讀上限時只使用界內資料。
 
 是否執行 L1.5 到 L3 由使用者決定。只生劇情摘要時可跳過。
 
-## 8. 調度與工具
+## 8. 調度與工具（CLI 子命令）
 
-- orchestrate.py 內建調度狀態機，依 progress、staging、window、arcs、L2、L3 狀態輸出下一個動作、參數、讀寫檔、命令與子代理 brief。涵蓋 L1 read、verify、repair、L1.5、L2、L3、done、blocked。外部 runner 只需迴圈呼叫。
-- stages.py 提供 status、next 派發、window、arcs、packet、finish、merge、recap 重建。
-- lookup.py 提供 range 章節檢索、quote 引文定位、entity 實體查詢。entity 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。
+單一執行檔 `novel-reader` 整合所有子命令：
+
+- `novel-reader orchestrate`：內建調度狀態機，依 progress、staging、window、arcs、L2、L3 狀態輸出下一個動作、參數、讀寫檔、命令與子代理 brief（JSON 或 Markdown）。涵蓋 L1 read、verify、repair、L1.5、L2、L3、done、blocked。外部 runner 只需迴圈呼叫。
+- `novel-reader stages <status|next|window|arcs|packet|finish|merge|recap|search|bounded>`：各層階段管理與發布交易。`search <START> <END> <WORD>` 在界內章節逐行搜尋關鍵字，輸出章號與命中行，章檔雜湊與批次內容先核對。`bounded <START> <END>` 組裝界內素材，完整覆蓋且已驗收批次給切片，其餘區間列入 reread，index 只取界內紀錄，引文逐句複驗座標，跨界批次引文去除 speaker、context、purpose 語意欄位。
+- `novel-reader lookup <range|quote|entity|supplement>`：章節檢索、引文定位與實體查詢。`entity` 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。`supplement <ARC>` 驗證並發布 `staging/extra.jsonl` 的補引文，限 1 到 5 則，須在本篇範圍內，座標定位與去重後追加到 `index/quotes.jsonl` 並經交易發布。
+- `novel-reader recover`：套用未完成的 `.transaction` 發布交易並刪除交易檔。存在 `.transaction` 時其他命令拒絕執行，先跑 `recover` 恢復同一發布。
+- `novel-reader summary <plan|check>`：分段摘要規劃與漢字容差檢查。
+- `novel-reader spotcheck`：固定種子語意抽樣。
 - 外部 runner 可用 workflow 逐批派發閱讀與驗證子代理，驗證失敗自動退回修正最多三輪，WARNING 必須由驗證者判斷後才發布。
 
-## 9. 環境
+## 9. 環境與建置
 
-- 需要 Python 3.12 以上與 uv，`uv sync --locked` 安裝。
-- Windows：uv 不在 PATH 時改用 `.venv\Scripts\python.exe` 直接執行 scripts，中文輸出亂碼加 `-X utf8`。
-- 書的分析產出不進 repo。raw、chapters、batches、staging 預設被 gitignore 排除。
+- 需要 Rust stable（Edition 2024），`cargo build --release` 產出單一靜態執行檔 `novel-reader`（Windows 為 `novel-reader.exe`）。
+- 零外部執行期依賴（無需 Python、uv 或系統 OpenCC DLL）；終端輸出原生 UTF-8，Windows 不再需要額外編碼旗標。
+- 書的分析產出不進 repo。`raw/`、`chapters/`、`batches/`、`staging/` 預設被 `.gitignore` 排除。
 
 ## 10. 測試與發布紀律
 
-- unittest 覆蓋匯入、驗證、派發、記憶包、冷卻喚醒、append、摘要 plan 與 check。ruff check 與 ruff format check 全過才推送。
+- `cargo test` 覆蓋匯入、s2t 長度守衛、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）與 check。
+- `cargo clippy --all-targets -- -D warnings` 與 `cargo fmt --check` 全過才推送。
 - 推送只加框架檔案，不帶入未追蹤書資料目錄。
 - commit 身分使用 GitHub noreply 信箱，不用私人信箱。
 
 ## 11. 已知邊界與未決事項
 
-- 80 張卡上限在超長篇後期會省略次要實體，靠喚醒與 lookup 補查，不保證全覆蓋。
-- 實體提及交叉檢查與退場結構化已定規格待實作，見 5.4 與 5.5。
+- 80 張卡上限在超長篇後期會省略次要實體，靠喚醒與 `lookup` 補查，不保證全覆蓋。
 - 語意漏記無法歸零。抽查實測模式：主線事實與立場可靠，次要人物去向與狀態變化是主要漏記來源。
-- 連載書追加新章後，摘要 plan 需重跑擴充，舊摘要段落不自動失效。
+- 連載書追加新章後，摘要 plan 需重跑擴充；僅先前不滿段的尾段會標記重寫，其餘已滿段舊摘要鎖定不自動失效。

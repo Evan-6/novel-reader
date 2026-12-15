@@ -1,0 +1,24 @@
+[package]
+name = "novel-reader"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "novel-reader"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+ferrous-opencc = "0.3"
+rand = "0.9"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"

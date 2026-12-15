@@ -1,0 +1,548 @@
+//! 強型別契約與共用 IO：manifest、progress、index 紀錄、原子寫入、交易發布。
+//! 核心狀態檔一律經強型別 struct 讀寫，未知擴充欄位以 extra 保留。
+//! 所有路徑皆相對書目錄，main 啟動時切換工作目錄到書目錄。
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::text;
+
+pub fn check(ok: bool, msg: impl Into<String>) -> Result<()> {
+    if ok { Ok(()) } else { bail!("{}", msg.into()) }
+}
+
+pub fn read(path: &str) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("讀取 {path} 失敗"))
+}
+
+pub fn load_typed<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
+    serde_json::from_str(&read(path)?)
+        .with_context(|| format!("{path} 不符合強型別契約，欄位缺漏或型別漂移"))
+}
+
+pub fn dump(data: &Value) -> String {
+    dump_typed(data)
+}
+
+pub fn dump_typed<T: Serialize>(data: &T) -> String {
+    let mut out = serde_json::to_string_pretty(data).unwrap_or_default();
+    out.push('\n');
+    out
+}
+
+pub fn lines(data: &[Value]) -> String {
+    lines_typed(data)
+}
+
+pub fn lines_typed<T: Serialize>(data: &[T]) -> String {
+    data.iter()
+        .map(|x| serde_json::to_string(x).unwrap_or_default() + "\n")
+        .collect()
+}
+
+/// 通用 JSONL 讀取。只供非核心契約檔使用，例如 staging/extra.jsonl 與
+/// staging/index_delta.jsonl 候選檔，delta 另有 delta_schema 精確欄位檢查。
+pub fn rows(path: &str) -> Result<Vec<Value>> {
+    if !Path::new(path).exists() {
+        return Ok(Vec::new());
+    }
+    read(path)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+pub fn rows_typed<T: for<'de> Deserialize<'de>>(path: &str) -> Result<Vec<T>> {
+    if !Path::new(path).exists() {
+        return Ok(Vec::new());
+    }
+    read(path)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .with_context(|| format!("{path} 紀錄不符合強型別契約，欄位缺漏或型別漂移"))
+        })
+        .collect()
+}
+
+pub fn digest(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 原子寫入：先寫暫存檔再 rename，避免中斷造成檔案損毀。
+pub fn write(path: &str, data: &str) -> Result<()> {
+    let target = Path::new(path);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 交易發布：先寫 .transaction 再逐檔套用。
+pub fn publish(changes: &mut BTreeMap<String, String>, progress: &Progress) -> Result<()> {
+    check(
+        !Path::new(".transaction").exists(),
+        "先執行 novel-reader recover",
+    )?;
+    changes.insert("progress.json".to_string(), dump_typed(progress));
+    let data: BTreeMap<String, String> = changes.clone();
+    write(".transaction", &dump_typed(&data))?;
+    recover()
+}
+
+pub fn recover() -> Result<()> {
+    let data: BTreeMap<String, String> = load_typed(".transaction")?;
+    for (path, content) in &data {
+        let ok = path == "progress.json"
+            || ((path.starts_with("accepted/")
+                || path.starts_with("state/")
+                || path.starts_with("index/"))
+                && !Path::new(path).components().any(|c| c.as_os_str() == ".."));
+        check(ok, "invalid transaction")?;
+        write(path, content)?;
+    }
+    std::fs::remove_file(".transaction")?;
+    Ok(())
+}
+
+pub fn load_manifest() -> Result<Manifest> {
+    load_typed("state/manifest.json")
+}
+
+pub fn current() -> Result<Progress> {
+    check(
+        !Path::new(".transaction").exists(),
+        "先執行 novel-reader recover",
+    )?;
+    load_typed("progress.json")
+}
+
+/// 讀來源檔並核對雜湊，回傳解碼後字元向量。座標以 Unicode scalar 計。
+pub fn original(manifest: &Manifest) -> Result<Vec<char>> {
+    let bytes = std::fs::read(&manifest.path)
+        .with_context(|| format!("讀取來源 {} 失敗", manifest.path))?;
+    check(digest(&bytes) == manifest.sha, "來源已變更，請核對版本")?;
+    Ok(text::decode(&bytes, &manifest.encoding)?.chars().collect())
+}
+
+/// 章節正文段落：逐 span 取原文、s2t 轉換並守衛長度。
+/// 回傳 (段落起始座標, 轉換後文字)。
+pub fn body(manifest: &Manifest, chapter: usize) -> Result<Vec<(usize, String)>> {
+    let raw = original(manifest)?;
+    body_from(&raw, manifest, chapter)
+}
+
+pub fn body_from(
+    raw: &[char],
+    manifest: &Manifest,
+    chapter: usize,
+) -> Result<Vec<(usize, String)>> {
+    let spans = manifest
+        .chapters
+        .get(chapter - 1)
+        .map(|c| c.spans.clone())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for [a, b] in spans {
+        let (a, b) = (a as usize, b as usize);
+        let segment = text::char_slice(raw, a, b);
+        out.push((a, text::clean_checked(&segment)?));
+    }
+    Ok(out)
+}
+
+/// 在章內唯一定位引文，回傳座標與原文片段。
+pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteRecord> {
+    let raw = original(manifest)?;
+    let mut hay: Vec<char> = Vec::new();
+    let mut loc: Vec<Option<(usize, usize)>> = Vec::new();
+    let mut prev: Option<usize> = None;
+    for (a, segment) in body_from(&raw, manifest, chapter)? {
+        if let Some(p) = prev
+            && !text::char_slice(&raw, p, a).trim().is_empty()
+        {
+            hay.push('\0');
+            loc.push(None);
+        }
+        let (compacted, positions) = text::compact(&segment, a);
+        hay.extend(compacted.chars());
+        loc.extend(positions.into_iter().map(Some));
+        prev = Some(a + segment.chars().count());
+    }
+    let key: Vec<char> = text::compact(quote, 0).0.chars().collect();
+    let find = |from: usize| -> Option<usize> {
+        if key.is_empty() || hay.len() < key.len() {
+            return None;
+        }
+        (from..=hay.len() - key.len()).find(|&i| hay[i..i + key.len()] == key[..])
+    };
+    let found = find(0);
+    check(
+        !key.is_empty()
+            && !key.contains(&'\0')
+            && found.is_some()
+            && find(found.unwrap() + 1).is_none(),
+        format!("Ch.{chapter} 引文無法唯一定位，請重抽或延長"),
+    )?;
+    let i = found.unwrap();
+    let j = i + key.len() - 1;
+    let (a, _) = loc[i].context("引文座標錯誤")?;
+    let (_, b) = loc[j].context("引文座標錯誤")?;
+    check(
+        (i == 0 || loc[i - 1] != loc[i]) && (j + 1 == loc.len() || loc[j + 1] != loc[j]),
+        "省略號不完整",
+    )?;
+    Ok(QuoteRecord {
+        chapter_id: chapter as u64,
+        start: a as u64,
+        end: b as u64,
+        text: text::char_slice(&raw, a, b),
+        id: None,
+        batch: None,
+        speaker: None,
+        context: None,
+        purpose: None,
+        extra: BTreeMap::new(),
+    })
+}
+
+pub fn validate_quote(manifest: &Manifest, quote: &QuoteRecord) -> Result<()> {
+    let chapter = quote.chapter_id as usize;
+    let record = manifest.chapters.get(chapter - 1).context("引文座標錯誤")?;
+    let (a, b) = (quote.start as usize, quote.end as usize);
+    let raw = original(manifest)?;
+    check(
+        record.start as usize <= a
+            && a < b
+            && b <= record.end as usize
+            && text::char_slice(&raw, a, b) == quote.text,
+        "引文座標錯誤",
+    )
+}
+
+pub fn batch_text(batch: &BatchRecord) -> Result<String> {
+    let content = read(&format!("batches/batch_{:03}.txt", batch.id))?;
+    check(digest(content.as_bytes()) == batch.sha, "批次檔已變更")?;
+    Ok(content)
+}
+
+/// index 紀錄強型別契約。欄位集合與既有書目錄 index 檔一致，
+/// 未知擴充欄位以 extra 保留，欄位拼錯或型別漂移在反序列化時報錯。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityRecord {
+    pub record_type: String,
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub category: String,
+    pub status: String,
+    pub chapter: u64,
+    pub note: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadRecord {
+    pub record_type: String,
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub chapter: u64,
+    pub related_entities: Vec<String>,
+    pub note: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// 實體與伏筆的合併檢視，供 hist 與 last 表使用。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IndexRecord {
+    Entity(EntityRecord),
+    Thread(ThreadRecord),
+}
+
+impl IndexRecord {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Entity(r) => &r.id,
+            Self::Thread(r) => &r.id,
+        }
+    }
+    pub fn record_type(&self) -> &str {
+        match self {
+            Self::Entity(r) => &r.record_type,
+            Self::Thread(r) => &r.record_type,
+        }
+    }
+    pub fn status(&self) -> &str {
+        match self {
+            Self::Entity(r) => &r.status,
+            Self::Thread(r) => &r.status,
+        }
+    }
+    pub fn chapter(&self) -> u64 {
+        match self {
+            Self::Entity(r) => r.chapter,
+            Self::Thread(r) => r.chapter,
+        }
+    }
+    pub fn is_entity(&self) -> bool {
+        matches!(self, Self::Entity(_))
+    }
+    pub fn from_value(value: &Value) -> Result<Self> {
+        Ok(serde_json::from_value(value.clone())?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterRecord {
+    pub start: u64,
+    pub end: u64,
+    pub number: String,
+    pub title: String,
+    #[serde(default = "default_true")]
+    pub story: bool,
+    pub spans: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchRecord {
+    pub id: u64,
+    pub start: u64,
+    pub end: u64,
+    pub size: u64,
+    pub sha: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub path: String,
+    pub sha: String,
+    pub encoding: String,
+    pub chapters: Vec<ChapterRecord>,
+    #[serde(default)]
+    pub batches: Vec<BatchRecord>,
+    #[serde(default)]
+    pub ad: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub exclude_title: Vec<String>,
+    #[serde(default)]
+    pub story_limit: Option<u64>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchStatus {
+    Pending,
+    Verified,
+    Blocked,
+}
+
+impl BatchStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Verified => "verified",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArcRecord {
+    pub id: u64,
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+    pub status: String,
+    pub reason: String,
+    pub conflict: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// appearances 值：實體 ID 對應最近出現批號，另有 secondary 鍵存次要實體清單。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Appearance {
+    Batch(i64),
+    Secondary(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Progress {
+    #[serde(rename = "L1", default)]
+    pub l1: BTreeMap<String, BatchStatus>,
+    #[serde(rename = "L1_5", default, skip_serializing_if = "Option::is_none")]
+    pub l1_5: Option<String>,
+    #[serde(rename = "L2", default, skip_serializing_if = "Option::is_none")]
+    pub l2: Option<BTreeMap<String, String>>,
+    #[serde(rename = "L3", default, skip_serializing_if = "Option::is_none")]
+    pub l3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arcs: Option<Vec<ArcRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearances: Option<BTreeMap<String, Appearance>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_failures: Option<BTreeMap<String, i64>>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Progress {
+    pub fn l1_status(&self, batch: u64) -> Option<BatchStatus> {
+        self.l1.get(&batch.to_string()).copied()
+    }
+    pub fn l2_status(&self, arc: u64) -> Option<&str> {
+        self.l2
+            .as_ref()
+            .and_then(|m| m.get(&arc.to_string()))
+            .map(String::as_str)
+    }
+    pub fn window_end(&self) -> u64 {
+        self.window_end.unwrap_or_default()
+    }
+    pub fn arcs(&self) -> &[ArcRecord] {
+        self.arcs.as_deref().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuoteRecord {
+    pub chapter_id: u64,
+    pub start: u64,
+    pub end: u64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummarySegment {
+    pub segment: u64,
+    pub start: u64,
+    pub end: u64,
+    pub story_chapters: u64,
+    #[serde(default)]
+    pub target_words: i64,
+    #[serde(default)]
+    pub min_words: i64,
+    #[serde(default)]
+    pub max_words: i64,
+    #[serde(default)]
+    pub batches: Vec<u64>,
+    #[serde(default)]
+    pub rewrite: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryPlan {
+    pub chapters_per_segment: u64,
+    #[serde(default)]
+    pub words_per_segment: u64,
+    #[serde(default)]
+    pub tolerance: f64,
+    pub segments: Vec<SummarySegment>,
+    #[serde(default)]
+    pub total_target_words: i64,
+    #[serde(default)]
+    pub covered_story_chapters: u64,
+    #[serde(default)]
+    pub unverified_story_chapters: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_contract_rejects_type_drift() {
+        // chapter 型別漂移為字串，強型別反序列化應報錯。
+        let bad = r#"{"record_type":"entity","id":"E001","name":"甲","aliases":[],"category":"character","status":"active","chapter":"1","note":"x"}"#;
+        assert!(serde_json::from_str::<EntityRecord>(bad).is_err());
+        // 必填欄位拼錯等同缺欄位，應報錯。
+        let typo = r#"{"record_type":"entity","id":"E001","naem":"甲","aliases":[],"category":"character","status":"active","chapter":1,"note":"x"}"#;
+        assert!(serde_json::from_str::<EntityRecord>(typo).is_err());
+        // manifest chapters 型別漂移應報錯。
+        let bad_manifest =
+            r#"{"path":"raw/book.txt","sha":"x","encoding":"utf8","chapters":{},"batches":[]}"#;
+        assert!(serde_json::from_str::<Manifest>(bad_manifest).is_err());
+        // progress L1 狀態值不在 enum 內應報錯。
+        assert!(serde_json::from_str::<Progress>(r#"{"L1":{"1":"done"}}"#).is_err());
+        // summary plan segment 章號型別漂移應報錯。
+        let bad_plan = r#"{"chapters_per_segment":10,"segments":[{"segment":1,"start":"1","end":10,"story_chapters":10}]}"#;
+        assert!(serde_json::from_str::<SummaryPlan>(bad_plan).is_err());
+    }
+
+    #[test]
+    fn typed_contract_preserves_unknown_fields() {
+        let row = r#"{"record_type":"entity","id":"E001","name":"甲","aliases":[],"category":"character","status":"active","chapter":1,"note":"x","future_field":42}"#;
+        let record: EntityRecord = serde_json::from_str(row).unwrap();
+        assert_eq!(record.extra["future_field"], json_value(42));
+        let round = serde_json::to_string(&record).unwrap();
+        assert!(round.contains("\"future_field\":42"));
+        let progress: Progress =
+            serde_json::from_str(r#"{"L1":{"1":"blocked"},"custom_stage":"x"}"#).unwrap();
+        assert_eq!(progress.l1_status(1), Some(BatchStatus::Blocked));
+        assert!(
+            serde_json::to_string(&progress)
+                .unwrap()
+                .contains("custom_stage")
+        );
+    }
+
+    fn json_value(n: i64) -> Value {
+        Value::from(n)
+    }
+}

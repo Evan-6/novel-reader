@@ -23,7 +23,7 @@
 寫完全部段落後執行：
 
 ```powershell
-uv run scripts/summary.py check
+novel-reader summary check
 ```
 
 逐段看輸出。超標段落壓縮次要支線與修飾，不足段落補因果細節與人物動機。修正後重跑 check，直到全部合格（exit code 0）才回報。回報段數、總字數與覆蓋章號範圍，不貼摘要全文。
