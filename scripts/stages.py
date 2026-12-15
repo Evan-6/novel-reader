@@ -38,7 +38,7 @@ def read_segments(total_lines):
     return [{"offset": offset, "limit": 40} for offset in range(1, total_lines + 1, 40)]
 
 
-def memory_pack(active_ids, entity_rows, thread_rows):
+def memory_pack(active_ids, entity_rows, thread_rows, batch=None):
     """從 index 組裝派發記憶包，人物與伏筆狀態不靠 rolling state 維護。
 
     實體卡取 active_entities 每個實體的最新紀錄，伏筆卡只取未解與
@@ -66,7 +66,7 @@ def memory_pack(active_ids, entity_rows, thread_rows):
     omitted_threads = len(open_threads) - len(shown_threads)
 
     lines = [
-        "# 派發記憶包",
+        f"# 派發記憶包 Batch {batch:03}" if batch else "# 派發記憶包",
         (
             "由 index 自動組裝。人物與伏筆狀態以本檔卡片為準，"
             "rolling state 只看局勢總覽與未解線索。"
@@ -206,7 +206,7 @@ def dispatch(print_output=True):
         for e in active_ids
         if e in latest
     ]
-    pack = memory_pack(active_ids, entity_rows, thread_rows)
+    pack = memory_pack(active_ids, entity_rows, thread_rows, batch=i)
     batch_lines = len(read(f"batches/batch_{i:03}.txt").splitlines())
     segments = read_segments(batch_lines)
     story_span = [story_no[n] for n in span if n in story_no]
