@@ -609,13 +609,35 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(pack["entities"], 80)
         self.assertEqual(pack["threads"], 80)
         self.assertEqual(pack["dormant_threads"], 1)
+        self.assertEqual(pack["awakened_threads"], 0)
         self.assertEqual(pack["omitted_threads"], 0)
         text = read("staging/memory_pack.md")
-        self.assertIn("## 休眠伏筆索引", text)
-        self.assertIn("F001 燈（埋設 Ch. 1，關聯 E001）", text)
+        # 休眠伏筆不列清單，末尾只留一行統計。
+        self.assertNotIn("## 休眠伏筆索引", text)
+        self.assertNotIn("F001", text)
+        self.assertIn("休眠伏筆 1 條未列入，本批命中已自動喚醒 0 條", text)
         # E001 只綁定休眠伏筆且最久未更新，不再享有強制保留優先序。
         self.assertNotIn("- E001 ", text)
         self.assertIn("- E081 ", text)
+        # 本批原文命中休眠實體名稱，自動喚醒實體與其綁定伏筆，優先序最高。
+        pack = memory_pack(
+            [x["id"] for x in entities],
+            entities,
+            threads,
+            batch=20,
+            start_chapter=400,
+            source_text="人物1推門而入，燈還亮著。",
+        )
+        self.assertEqual(pack["entities"], 80)
+        self.assertEqual(pack["threads"], 80)
+        self.assertEqual(pack["awakened_entities"], 1)
+        self.assertEqual(pack["awakened_threads"], 1)
+        self.assertEqual(pack["dormant_threads"], 0)
+        text = read("staging/memory_pack.md")
+        self.assertIn("- E001 ", text)
+        self.assertIn("- F001 ", text)
+        self.assertIn("休眠伏筆 0 條未列入，本批命中已自動喚醒 1 條", text)
+        self.assertNotIn("推門而入", text)
 
     def test_dispatch_dormant_thread_not_forced(self):
         self.stage(1)
@@ -626,9 +648,16 @@ class Pipeline(unittest.TestCase):
         manifest["batches"][1]["end"] = 416
         write("state/manifest.json", dump(manifest))
         data = dispatch()
+        # 休眠綁定實體不強制併入 active_entities。
         self.assertEqual(data["next"]["active_entities"], [])
-        self.assertEqual(data["next"]["memory_pack"]["dormant_threads"], 1)
-        self.assertIn("## 休眠伏筆索引", read("staging/memory_pack.md"))
+        # 本批原文命中別名阿明與小方，記憶包自動喚醒實體與伏筆。
+        self.assertEqual(data["next"]["memory_pack"]["awakened_threads"], 1)
+        self.assertEqual(data["next"]["memory_pack"]["dormant_threads"], 0)
+        text = read("staging/memory_pack.md")
+        self.assertNotIn("## 休眠伏筆索引", text)
+        self.assertIn("- E001 方明", text)
+        self.assertIn("- F001 燈", text)
+        self.assertIn("休眠伏筆 0 條未列入，本批命中已自動喚醒 1 條", text)
 
     def test_append_extends_batches_and_rejects_prefix_change(self):
         self.stage(1)
@@ -688,6 +717,27 @@ class Pipeline(unittest.TestCase):
             prepare("raw/a.txt", exclude_title=["宣傳"], append=True)
         self.assertEqual(read("state/manifest.json"), manifest_text)
         self.assertEqual(read("progress.json"), progress_text)
+
+    def test_append_full_file_after_verified_tail(self):
+        # 完整新檔餵入：舊章跳過，已 verified 的不滿批尾批不重切。
+        self.both()
+        old_manifest = load("state/manifest.json")
+        self.assertEqual(len(old_manifest["batches"]), 2)
+        write(
+            "raw/a.txt",
+            self.raw + "".join(f"第{n}章 標題{n}\n正文{n}。\n" for n in range(35, 40)),
+        )
+        result = prepare("raw/a.txt", append=True)
+        self.assertEqual(result["added_chapters"], 5)
+        self.assertEqual(result["added_batches"], 1)
+        manifest = load("state/manifest.json")
+        self.assertEqual(manifest["batches"][:2], old_manifest["batches"])
+        self.assertEqual(manifest["batches"][2]["start"], 35)
+        self.assertEqual(manifest["batches"][2]["end"], 39)
+        progress = current()
+        self.assertEqual(progress["L1"]["1"], "verified")
+        self.assertEqual(progress["L1"]["2"], "verified")
+        self.assertEqual(progress["L1"]["3"], "pending")
 
     def test_groups(self):
         g = groups([2300] * 1000)
