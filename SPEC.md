@@ -167,9 +167,9 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 正式產出階段，解決 L1 太碎與 L2 偏文學批評之間缺少純劇情回顧的斷層。
 
 - 規格：每 X 章 Y 字，預設每 10 章 500 字，密度約每章 50 字，壓縮比約 60 比 1。
-- `novel-reader summary plan`：參數 `--chapters-per-segment`、`--words-per-segment`、`--tolerance`，預設 10、500、0.1。只涵蓋已驗收批次覆蓋的正文章節，依正文章數切段，尾段不足時目標字數按比例縮小。產出 `staging/summary_plan.json`，每段含段號、章號起訖、正文章數、目標字數、上下限與涵蓋批次。
+- `novel-reader summary plan`：參數 `--chapters-per-segment`、`--words-per-segment`、`--tolerance`，預設 10、500、0.1。只涵蓋已驗收批次覆蓋的正文章節，依正文章數切段，尾段不足時目標字數按比例縮小。產出 `staging/summary_plan.json`，每段含段號、章號起訖、正文章數、目標字數、上下限與涵蓋批次。容差非對稱，下限為目標 65%，上限為目標加容差，慢節奏段落不逼複讀灌水。
 - 連載追加銜接規則：`--append` 追加新章並重跑 `summary plan` 時，**僅將先前不滿段的舊尾段標記為需重寫（併入新滿段）**，其餘已滿段的舊摘要段落鎖定不動。
-- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段標題格式為 `## Ch. 起-訖`。
+- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段標題格式為 `## Ch. 起-訖`。禁止段尾重複前文事件，禁止評論性結語，純劇情摘要。
 - `novel-reader summary check`：逐段計漢字數（只計 CJK Unified Ideographs 區段），與 plan 對照段數、章號範圍與容差。超出容差以非零 exit code 報錯，生成迴圈靠它壓縮或補細節到容差內。
 - 產出 `accepted/summary.md`。總量隨書長自然放大，不做全書固定字數壓縮。
 

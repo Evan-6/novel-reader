@@ -98,7 +98,9 @@ pub fn plan(
             end,
             story_chapters: part.len() as u64,
             target_words: target,
-            min_words: py_round(target as f64 * (1.0 - tolerance)),
+            // 非對稱容差：下限放寬到目標 65%，慢節奏段落不逼複讀灌水，
+            // 上限仍嚴卡防膨脹。
+            min_words: py_round(target as f64 * (1.0 - tolerance).min(0.65)),
             max_words: py_round(target as f64 * (1.0 + tolerance)),
             batches: segment_batches,
             rewrite: needs_rewrite(start, end, tail),
