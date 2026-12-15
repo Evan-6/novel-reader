@@ -42,6 +42,7 @@ from verify_batch import (
     ENTITY,
     FIELDS,
     QUOTES,
+    THREAD,
     archive,
     fix_staging,
     quote_format_errors,
@@ -540,6 +541,47 @@ class Pipeline(unittest.TestCase):
         )
         self.assertIn(f"共 {lines_count} 行", data["next"]["brief"])
         self.assertIn("原始輸出尾段", data["next"]["brief"])
+
+    def test_dispatch_memory_pack(self):
+        self.stage(1)
+        verify(1, True)
+        # 補一筆較新的實體狀態與一條已回收伏筆，驗證卡片取最新且已回收不出現。
+        write(
+            ENTITY,
+            read(ENTITY)
+            + lines([dict(E, chapter=16, status="inactive", note="離城遠行")]),
+        )
+        write(
+            THREAD,
+            read(THREAD)
+            + lines(
+                [
+                    dict(
+                        F,
+                        id="F002",
+                        title="舊謎",
+                        status="已解",
+                        chapter=16,
+                        note="已回收",
+                    )
+                ]
+            ),
+        )
+        data = dispatch()
+        pack = data["next"]["memory_pack"]
+        self.assertEqual(pack["path"], "staging/memory_pack.md")
+        self.assertEqual(pack["entities"], 1)
+        self.assertEqual(pack["threads"], 1)
+        self.assertIn("staging/memory_pack.md", data["next"]["read"])
+        self.assertIn("memory_pack.md", data["next"]["brief"])
+        text = read("staging/memory_pack.md")
+        self.assertIn("E001 方明", text)
+        self.assertIn("inactive", text)
+        self.assertIn("離城遠行", text)
+        self.assertIn("首見 Ch. 1", text)
+        self.assertIn("F001 燈 [未解]", text)
+        self.assertNotIn("F002", text)
+        self.assertNotIn("舊謎", text)
 
     def test_groups(self):
         g = groups([2300] * 1000)

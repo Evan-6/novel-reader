@@ -19,6 +19,11 @@ from verify_batch import ENTITY, QUOTES, THREAD, archive
 
 MASTER = "accepted/L2_arcs/master_quotes_index.md"
 ARCS = "accepted/L1_5/arcs.md"
+MEMORY_PACK = "staging/memory_pack.md"
+# 記憶包卡片上限。80 張約一萬字，夠涵蓋當前篇章人物與未解線索，
+# 再多會稀釋閱讀子代理注意力，省略部分改用 lookup 按需查詢。
+MEMORY_ENTITY_LIMIT = 80
+MEMORY_THREAD_LIMIT = 80
 
 
 def slice_path(i):
@@ -31,6 +36,85 @@ def arc_path(i):
 
 def read_segments(total_lines):
     return [{"offset": offset, "limit": 40} for offset in range(1, total_lines + 1, 40)]
+
+
+def memory_pack(active_ids, entity_rows, thread_rows):
+    """從 index 組裝派發記憶包，人物與伏筆狀態不靠 rolling state 維護。
+
+    實體卡取 active_entities 每個實體的最新紀錄，伏筆卡只取未解與
+    部分回收者。超過上限時優先保留綁定未解伏筆與最近更新的實體，
+    伏筆保留最近更新者，省略數量註明在檔案末尾。
+    """
+    entities = {}
+    for x in entity_rows:
+        entities.setdefault(x["id"], []).append(x)
+    threads = {}
+    for x in thread_rows:
+        threads.setdefault(x["id"], []).append(x)
+    open_threads = [
+        xs[-1] for xs in threads.values() if xs[-1]["status"] in ("未解", "部分回收")
+    ]
+    bound = {e for t in open_threads for e in t["related_entities"]}
+    candidates = [e for e in active_ids if e in entities]
+    candidates.sort(
+        key=lambda e: (e in bound, entities[e][-1]["chapter"]), reverse=True
+    )
+    selected = candidates[:MEMORY_ENTITY_LIMIT]
+    omitted_entities = len(candidates) - len(selected)
+    open_threads.sort(key=lambda t: t["chapter"], reverse=True)
+    shown_threads = open_threads[:MEMORY_THREAD_LIMIT]
+    omitted_threads = len(open_threads) - len(shown_threads)
+
+    lines = [
+        "# 派發記憶包",
+        (
+            "由 index 自動組裝。人物與伏筆狀態以本檔卡片為準，"
+            "rolling state 只看局勢總覽與未解線索。"
+        ),
+        "",
+        "## 現役實體",
+    ]
+    for e in selected:
+        xs = entities[e]
+        last = xs[-1]
+        aliases = []
+        for x in xs:
+            for a in x["aliases"]:
+                if a not in aliases and a != last["name"]:
+                    aliases.append(a)
+        alias = f"，別名 {'、'.join(aliases)}" if aliases else ""
+        lines.append(
+            f"- {e} {last['name']}（{last['category']}，{last['status']}{alias}）"
+            f"首見 Ch. {xs[0]['chapter']}，最新 Ch. {last['chapter']}：{last['note']}"
+        )
+    lines += ["", "## 未解伏筆"]
+    for t in shown_threads:
+        xs = threads[t["id"]]
+        related = "、".join(
+            f"{e} {entities[e][-1]['name']}" if e in entities else e
+            for e in t["related_entities"]
+        )
+        lines.append(
+            f"- {t['id']} {t['title']} [{t['status']}] 埋設 Ch. {xs[0]['chapter']}，"
+            f"最新 Ch. {t['chapter']}，關聯 {related}：{t['note']}"
+        )
+    if omitted_entities or omitted_threads:
+        lines += [
+            "",
+            (
+                f"省略實體 {omitted_entities} 個、伏筆 {omitted_threads} 條。"
+                "需要時用 uv run scripts/lookup.py entity 名稱 查詢，"
+                "不要整份 grep index。"
+            ),
+        ]
+    write(MEMORY_PACK, "\n".join(lines) + "\n")
+    return {
+        "path": MEMORY_PACK,
+        "entities": len(selected),
+        "threads": len(shown_threads),
+        "omitted_entities": omitted_entities,
+        "omitted_threads": omitted_threads,
+    }
 
 
 def verified(m, p):
@@ -92,7 +176,9 @@ def dispatch(print_output=True):
             count += 1
             story_no[n] = count
     span = range(pending["start"], pending["end"] + 1)
-    latest = {x["id"]: x for x in rows(ENTITY)}
+    entity_rows = rows(ENTITY)
+    thread_rows = rows(THREAD)
+    latest = {x["id"]: x for x in entity_rows}
     active_ids = []
     in_active = False
     for line in read("state/rolling_state.md").splitlines():
@@ -103,7 +189,7 @@ def dispatch(print_output=True):
             if hit:
                 active_ids.append(hit[1])
     # 綁定未解或部分回收伏筆的實體強制保留，避免精簡狀態後造新 ID。
-    thread_latest = {x["id"]: x for x in rows(THREAD)}
+    thread_latest = {x["id"]: x for x in thread_rows}
     for thread in thread_latest.values():
         if thread["status"] in ("未解", "部分回收"):
             for e in thread["related_entities"]:
@@ -120,6 +206,7 @@ def dispatch(print_output=True):
         for e in active_ids
         if e in latest
     ]
+    pack = memory_pack(active_ids, entity_rows, thread_rows)
     batch_lines = len(read(f"batches/batch_{i:03}.txt").splitlines())
     segments = read_segments(batch_lines)
     story_span = [story_no[n] for n in span if n in story_no]
@@ -135,10 +222,12 @@ def dispatch(print_output=True):
             "story_end": story_span[-1] if story_span else None,
             "non_story_chapters": non_story,
             "active_entities": active_entities,
+            "memory_pack": pack,
             "spoiler_cap_chapter": pending["end"],
             "prompt": "prompts/L1_subagent_prompt.md",
             "read": [
                 "state/rolling_state.md",
+                MEMORY_PACK,
                 f"batches/batch_{i:03}.txt",
             ],
             "read_segments": segments,
@@ -164,8 +253,10 @@ def dispatch(print_output=True):
         f"你是 L1 閱讀子代理，只做 Batch {i:03}，"
         f"規範章號 Ch. {pending['start']} - {pending['end']}。{note}"
         "固定三輪。第一輪平行讀入 prompts/L1_subagent_prompt.md、"
-        f"state/rolling_state.md 與 batch 檔共 {batch_lines} 行，分 {len(segments)} 段，"
+        f"state/rolling_state.md、{MEMORY_PACK} 與 batch 檔共 {batch_lines} 行，"
+        f"分 {len(segments)} 段，"
         f"offset {'、'.join(str(s['offset']) for s in segments)}，limit 均為 40。"
+        "人物與伏筆狀態以記憶包卡片為準，rolling state 只看局勢總覽。"
         "實體 ID 優先沿用派發資料 active_entities 的清單，"
         "查不到才跑 uv run scripts/lookup.py entity 名稱，不要整份 grep index。"
         "第二輪一次寫完三個 staging 候選檔。"

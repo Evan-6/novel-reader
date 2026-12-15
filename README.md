@@ -49,7 +49,7 @@ uv run scripts/stages.py next
 
 來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`stages.py next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。
 
-匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定未解或部分回收伏筆的實體強制保留在清單內。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定未解伏筆與最近更新者。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `uv run scripts/stages.py recap` 從既有切片重建。
 
 後續批次、分篇、篇章分析與合併：
 
