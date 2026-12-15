@@ -51,3 +51,5 @@
 {"record_type":"entity","id":"E012","name":"角色本名","aliases":["別名","敬稱"],"category":"character","status":"active","chapter":105,"note":"狀態變更"}
 {"record_type":"foreshadowing","id":"F008","title":"伏筆簡稱","status":"未解","chapter":108,"related_entities":["E012"],"note":"線索或回收說明"}
 ```
+
+退場節去向決定若該角色明確離開當前舞台（長時間不會再出場，形式依小說而定），該行須標記「離開舞台」，且 delta 必須有該實體的狀態或 note 更新。普通換場景不標記。

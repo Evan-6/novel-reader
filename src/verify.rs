@@ -623,18 +623,7 @@ pub fn parse_exit_section(
         )?;
         let chapter = chapter.unwrap_or_default();
         let permanent = body.contains("永久退場");
-        let stage_leaving = [
-            "閉關",
-            "囚禁",
-            "遠行",
-            "長眠",
-            "沉睡",
-            "被困",
-            "遠赴",
-            "離開當前",
-        ]
-        .iter()
-        .any(|k| body.contains(k));
+        let stage_leaving = body.contains("離開舞台");
         let kind = if ["死亡", "陣亡", "身亡", "喪命"]
             .iter()
             .any(|k| body.contains(k))
