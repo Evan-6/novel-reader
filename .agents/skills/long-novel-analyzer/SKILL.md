@@ -24,5 +24,8 @@ description: 分批閱讀超長篇中文小說與網路連載，做區間摘要�
 ## L2
 依序為每個 final 執行 `uv run scripts/stages.py packet 1`。依 prompts/L2.md 僅使用該 packet。跨篇批次禁止直接交付完整切片，由新子代理依 reread 以 search 補讀界內原文。引文不足時代理交付 staging/extra.jsonl，每行含 chapter_id、text、speaker、context、purpose，由調度者執行 `uv run scripts/lookup.py supplement 1` 驗證後重建 packet。檢查每節證據與反證，再執行 `uv run scripts/stages.py finish 1`，複驗引文、清狀態並提交。編號替換為實際篇號。
 
+## 分段劇情摘要
+L1 推進到所需範圍後執行 `uv run scripts/summary.py plan`，預設每 10 章正文 500 字，可用 `--chapters-per-segment`、`--words-per-segment`、`--tolerance` 調整。計畫只涵蓋已驗收批次的正文章節。派子代理依 prompts/summary.md 只用對應批次 L1 切片與 state/recap.md 逐段生成 accepted/summary.md，不讀原文。生成後跑 `uv run scripts/summary.py check` 逐段驗證漢字數，不合格段落壓縮或補細節後重跑，直到 exit code 0。L1 繼續推進後重跑 plan 擴充新段落。
+
 ## L2.5、L3
 按需用已驗收篇章與界內索引撰寫跨篇專題，複核後放 accepted/L3_master/topic_名稱.md。全部定稿後 `uv run scripts/stages.py merge` 並提交，依 prompts/L3.md 問答。證據不足須先檢索再說明限制，不自行補寫。

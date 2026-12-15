@@ -10,6 +10,7 @@
 - **L1.5**：只依 L1 切片與斷點訊號分篇，區分 `final` 與 `provisional`。
 - **L2**：逐篇分析局勢、主題、人物對照、母題演化與精選引文。
 - **L2.5 / L3**：用已驗收篇章與界內索引做跨篇專題與問答。有閱讀上限時，只使用界內資料。
+- **分段劇情摘要**：依已驗收 L1 切片生成密度固定的劇情摘要，預設每 10 章正文 500 字，字數可控且逐段驗證。
 
 ## 特色
 
@@ -72,6 +73,16 @@ uv run scripts/spotcheck.py --seed 0 --count 3
 
 spotcheck 以固定種子從已驗收批次抽樣，產出 staging/spotcheck_packet.json 供複核子代理核對骨架與章節內容是否相符，抽樣結果可重現。
 
+分段劇情摘要先產出切段計畫，再依 prompts/summary.md 由子代理逐段生成，最後逐段驗證字數。計畫只涵蓋已驗收批次的正文章節，未驗收範圍不納入。最後一段正文章數不足時，目標字數按比例縮小。
+
+```powershell
+uv run scripts/summary.py plan
+uv run scripts/summary.py plan --chapters-per-segment 20 --words-per-segment 800 --tolerance 0.1
+uv run scripts/summary.py check
+```
+
+plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要寫入 accepted/summary.md，每段標題為「## Ch. 起-訖」。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
+
 局部檢索與引文定位：
 
 ```powershell
@@ -92,7 +103,7 @@ uv run --locked python -m unittest discover -s tests
 
 - [RESUME.md](RESUME.md)：工作區入口、續讀規則與驗證範圍。
 - [.agents/skills/long-novel-analyzer/SKILL.md](.agents/skills/long-novel-analyzer/SKILL.md)：完整操作流程與調度規則。
-- `prompts/`：L1、L1.5、L2、L3 的子代理提示模板。
+- `prompts/`：L1、L1.5、L2、L3 與分段劇情摘要的子代理提示模板。
 
 ## 注意
 

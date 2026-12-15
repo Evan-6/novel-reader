@@ -35,6 +35,8 @@ from stages import (
     search,
     window,
 )
+from summary import check_summary
+from summary import plan as summary_plan
 from verify_batch import (
     ENTITY,
     FIELDS,
@@ -463,6 +465,39 @@ class Pipeline(unittest.TestCase):
             report = load("state/source_report.json")
             self.assertEqual(report["empty_chapters"][0]["chapter"], 2)
             self.assertEqual(report["story_chapters"], 2)
+
+    def test_summary_plan_excludes_unverified(self):
+        with self.assertRaises(ValueError):
+            summary_plan()
+        self.stage(1)
+        verify(1, True)
+        end = self.m["batches"][0]["end"]
+        data = summary_plan()
+        self.assertEqual(data["covered_story_chapters"], end)
+        self.assertEqual(data["unverified_story_chapters"], 34 - end)
+        self.assertEqual(data["segments"][0]["start"], 1)
+        self.assertEqual(data["segments"][-1]["end"], end)
+        self.assertTrue(all(s["batches"] == [1] for s in data["segments"]))
+        self.assertEqual(sum(s["story_chapters"] for s in data["segments"]), end)
+        self.assertEqual(load("staging/summary_plan.json"), data)
+
+    def test_summary_check_word_count(self):
+        self.both()
+        data = summary_plan()
+        self.assertEqual(len(data["segments"]), 4)
+        self.assertEqual(data["segments"][-1]["story_chapters"], 4)
+        self.assertEqual(data["segments"][-1]["target_words"], 200)
+        self.assertEqual(data["total_target_words"], 1700)
+        text = "".join(
+            f"## Ch. {s['start']}-{s['end']}\n" + "字" * s["target_words"] + "\n"
+            for s in data["segments"]
+        )
+        write("accepted/summary.md", text)
+        self.assertEqual(check_summary(), 0)
+        write("accepted/summary.md", text.replace("字" * 500, "字" * 600, 1))
+        self.assertEqual(check_summary(), 1)
+        write("accepted/summary.md", text.replace("## Ch. 1-10", "## Ch. 1-9"))
+        self.assertEqual(check_summary(), 1)
 
     def test_groups(self):
         g = groups([2300] * 1000)
