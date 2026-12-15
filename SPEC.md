@@ -37,7 +37,7 @@ Cargo.toml                    單一 crate 或 workspace，產出二進位檔 no
 src/
   main.rs                     CLI 入口（clap subcommands）
   schema.rs                   serde 強型別契約（Manifest, Progress, EntityRecord, ForeshadowingRecord, QuoteRecord, SummaryPlan）
-  text.rs                     編碼解碼（encoding_rs）、OpenCC s2t 轉換、CJK 計數、共用泛稱黑名單
+  text.rs                     編碼解碼（encoding_rs）、OpenCC s2t 轉換、CJK 計數、碰撞忽略
   preprocess.rs               切章、來源異常檢測、--force 與 --append
   memory.rs                   記憶包組裝、冷卻降權、aho-corasick 關鍵字喚醒
   verify.rs                   切片格式、引文座標核對、--selfcheck、--fix、提及交叉檢查、退場連動
@@ -128,7 +128,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - `active_entities` 由 rolling state Active 區段與綁定活躍伏筆的實體聯集派生。
 - 綁定未解或部分回收伏筆的實體強制保留優先序。
 - 冷卻降權：未解或部分回收伏筆最新紀錄距離派發起始章超過 300 章視為休眠，不佔完整卡片配額，記憶包末尾只留一行統計。休眠綁定實體不享有強制保留。
-- 關鍵字喚醒：組裝前以 `aho-corasick` 單趟掃描本批原文，休眠實體名稱或別名命中即喚醒實體卡，綁定休眠伏筆連帶喚醒，優先序最高，仍受 80 張上限。別名過濾規則與 5.4 **共用同一份泛稱黑名單**（排除長度 < 2 字者及稱謂泛稱詞，避免誤喚醒排擠配額）。原文內容不寫進記憶包。
+- 關鍵字喚醒：組裝前以 `aho-corasick` 單趟掃描本批原文，休眠實體名稱或別名命中即喚醒實體卡，綁定休眠伏筆連帶喚醒，優先序最高，仍受 80 張上限。別名過濾與 5.4 共用同一規則：只排除長度 < 2 字者，兩個以上實體共用的別名視為泛稱或繼承稱號一律忽略，框架不寫死題材詞彙。源頭分流，aliases 只放專名與馬甲，職稱輩分寫進 note。原文內容不寫進記憶包。
 - 超過上限時省略數量註明在記憶包末尾，子代理可用 `novel-reader lookup` 按需補查。省略是明示降級，不是靜默丟失。
 
 ### 5.4 驗證與品管
@@ -146,7 +146,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 - `verify` 以 `aho-corasick` 掃描本批原文，比對 index 已知實體名稱與別名。
 - 觸發門檻：本批出現 3 次以上，或出現在章節標題。
-- 共用泛稱黑名單（與 5.3 一致）：過濾單字別名與稱謂泛稱詞（大哥、師傅、前輩、老師、長老、宗主等）。
+- 別名過濾與 5.3 一致：只排除單字別名，兩個以上實體共用的別名碰撞忽略。aliases 只放專名與馬甲，職稱輩分寫進 note，框架不維護泛稱黑名單。
 - 命中但切片與 delta 均未提及，產出 `WARNING` 附實體 ID、名稱、出現次數與章號，只警告不擋發布。
 
 ### 5.5 本批退場與去向

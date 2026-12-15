@@ -671,7 +671,8 @@ pub struct MentionHit {
 }
 
 /// 實體提及交叉檢查。aho-corasick 掃本批原文，比對 index 已知實體名稱與別名，
-/// 過濾走 text::scannable。出現 3 次以上或出現在章節標題即觸發，
+/// 過濾走 text::scannable，兩個以上實體共用的別名視為泛稱或繼承稱號，
+/// 程式無法消歧，一律忽略不計。出現 3 次以上或出現在章節標題即觸發，
 /// 切片與 delta 均未提及 ID 或名稱才回傳命中。titles 為本批章號與標題清單。
 pub fn mention_cross_check(
     batch_text: &str,
@@ -698,6 +699,19 @@ pub fn mention_cross_check(
             }
         }
     }
+    // 碰撞忽略：共用別名不進模式表，計數與標題觸發都不算。
+    let shared: std::collections::HashSet<String> = patterns
+        .iter()
+        .zip(&pattern_entities)
+        .filter(|(_, owners)| owners.len() >= 2)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let kept: Vec<usize> = (0..patterns.len())
+        .filter(|&i| pattern_entities[i].len() < 2)
+        .collect();
+    let patterns: Vec<String> = kept.iter().map(|&i| patterns[i].clone()).collect();
+    let pattern_entities: Vec<Vec<usize>> =
+        kept.iter().map(|&i| pattern_entities[i].clone()).collect();
     if patterns.is_empty() {
         return Vec::new();
     }
@@ -738,7 +752,7 @@ pub fn mention_cross_check(
             .filter(|(_, title)| {
                 names
                     .iter()
-                    .filter(|n| text::scannable(n))
+                    .filter(|n| text::scannable(n) && !shared.contains(*n))
                     .any(|n| title.contains(n.as_str()))
             })
             .map(|(chapter, _)| *chapter)
@@ -1327,7 +1341,7 @@ mod tests {
     fn cross_check_threshold_and_title_trigger() {
         let entities = vec![
             entity("E001", "方明", &["小方", "師傅"]),
-            entity("E002", "陳長生", &[]),
+            entity("E002", "陳長生", &["師傅"]),
         ];
         let titles = vec![(1, "初入城".to_string()), (2, "陳長生夜訪".to_string())];
         // 方明出現兩次未達門檻，陳長生只在標題與正文各一次仍觸發。
@@ -1337,7 +1351,7 @@ mod tests {
         assert_eq!(hits[0].id, "E002");
         assert!(hits[0].in_title);
         assert_eq!(hits[0].chapters, vec![2]);
-        // 方明第三次出現即達門檻，泛稱師傅不計入。
+        // 方明第三次出現即達門檻，共用別名師傅碰撞忽略不計入。
         let text3 = "### 第1章 初入城\n方明、方明、方明。\n";
         let hits = mention_cross_check(text3, &titles[..1], &entities, "骨架未點名", &[]);
         assert_eq!(hits.len(), 1);

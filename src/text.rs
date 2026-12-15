@@ -1,21 +1,12 @@
-//! 文字層：編碼解碼、OpenCC s2t、CJK 計數、共用泛稱黑名單、引文壓縮定位。
+//! 文字層：編碼解碼、OpenCC s2t、CJK 計數、引文壓縮定位。
 
 use anyhow::{Result, bail};
 use std::sync::OnceLock;
 
-/// 泛稱黑名單。記憶包關鍵字喚醒與實體提及交叉檢查共用同一份，
-/// 避免稱謂詞誤喚醒或誤報排擠配額。
-pub const GENERIC_NAMES: &[&str] = &[
-    "大哥", "師傅", "師父", "前輩", "老師", "長老", "宗主", "掌門", "師兄", "師弟", "師姐", "師妹",
-    "先生", "小姐", "公子", "大人", "陛下", "殿下", "將軍", "元帥", "國師", "聖主", "聖子", "聖女",
-    "族長", "家主", "門主", "閣主", "樓主", "城主", "父親", "母親", "爺爺", "奶奶", "哥哥", "弟弟",
-    "姐姐", "妹妹", "朋友", "道友", "小子", "丫頭", "老頭", "老者", "少年", "少女", "青年", "女子",
-    "男子", "眾人", "弟子", "護衛", "侍女", "管家", "皇帝", "皇后", "太子", "公主", "王爺", "侯爺",
-];
-
-/// 名稱是否可用於掃描比對。單字與泛稱一律排除。
+/// 名稱是否可用於掃描比對。只排除單字，泛稱靠源頭分流與碰撞忽略處理，
+/// 框架不寫死任何題材詞彙。
 pub fn scannable(name: &str) -> bool {
-    name.chars().count() >= 2 && !GENERIC_NAMES.contains(&name)
+    name.chars().count() >= 2
 }
 
 fn converter() -> &'static ferrous_opencc::OpenCC {
@@ -163,7 +154,7 @@ mod tests {
     #[test]
     fn hanzi_and_scannable() {
         assert_eq!(hanzi_count("陳長生abc123"), 3);
-        assert!(!scannable("師傅"));
+        assert!(scannable("師傅"));
         assert!(!scannable("陳"));
         assert!(scannable("陳長生"));
     }

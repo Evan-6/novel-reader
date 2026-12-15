@@ -43,7 +43,7 @@ pub fn dormant_thread(thread: &ThreadRecord, start: Option<usize>) -> bool {
 }
 
 /// 實體全部紀錄的名稱與別名，去重後只留可掃描者。
-/// 單字與泛稱由共用黑名單過濾，避免稱謂詞誤喚醒排擠配額。
+/// 只排除單字，泛稱靠源頭分流與碰撞忽略處理。
 fn entity_names(rows: &[&EntityRecord]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for row in rows {
@@ -58,7 +58,8 @@ fn entity_names(rows: &[&EntityRecord]) -> Vec<String> {
 }
 
 /// 以 aho-corasick 單趟掃描原文，命中任一名稱或別名的實體即喚醒。
-/// 同名可能屬於多個實體，模式表保留全部對應關係，重疊命中也計入。
+/// 兩個以上實體共用的別名視為泛稱或繼承稱號，程式無法消歧，一律忽略。
+/// 共用判定看全部實體，不只看休眠候選。
 fn awakened_by_text(
     candidates: &HashSet<String>,
     entities: &HashMap<String, Vec<&EntityRecord>>,
@@ -85,6 +86,18 @@ fn awakened_by_text(
             }
         }
     }
+    // 碰撞忽略：以全部實體判定共用別名。
+    let mut name_owners: HashMap<String, HashSet<String>> = HashMap::new();
+    for (id, rows) in entities {
+        for name in entity_names(rows) {
+            name_owners.entry(name).or_default().insert(id.clone());
+        }
+    }
+    let kept: Vec<usize> = (0..patterns.len())
+        .filter(|&i| name_owners.get(&patterns[i]).is_none_or(|o| o.len() < 2))
+        .collect();
+    let patterns: Vec<String> = kept.iter().map(|&i| patterns[i].clone()).collect();
+    let owners: Vec<Vec<String>> = kept.iter().map(|&i| owners[i].clone()).collect();
     let mut awakened = HashSet::new();
     if patterns.is_empty() || source_text.is_empty() {
         return awakened;
@@ -346,7 +359,7 @@ mod tests {
         let entities = vec![
             entity("E001", "陳長生", &["長生"], 1),
             entity("E002", "王小明", &["師傅"], 1),
-            entity("E003", "李青雲", &[], 490),
+            entity("E003", "李青雲", &["師傅"], 490),
         ];
         let threads = vec![thread("F001", 1, &["E001"]), thread("F002", 1, &["E002"])];
         let active = vec!["E003".to_string()];
@@ -363,7 +376,7 @@ mod tests {
         .unwrap();
         let pack = std::fs::read_to_string(MEMORY_PACK).unwrap();
 
-        // 原文只命中泛稱別名，不喚醒休眠實體與伏筆。
+        // 原文只命中共用別名，碰撞忽略，不喚醒休眠實體與伏筆。
         let generic = memory_pack(
             &active,
             &entities,
