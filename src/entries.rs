@@ -510,7 +510,7 @@ pub fn render_slice(entries: &L1Entries, batch: usize, start: i64, end: i64) -> 
                 exit.kind.as_str()
             };
             let stage = if exit.leave_stage {
-                " 離開舞臺"
+                " 離開舞台"
             } else {
                 ""
             };
@@ -652,7 +652,7 @@ mod tests {
             "{slice}"
         );
         assert!(
-            slice.contains("  - E002 李念生 Ch. 3 去向決定 離開舞臺"),
+            slice.contains("  - E002 李念生 Ch. 3 去向決定 離開舞台"),
             "{slice}"
         );
         assert!(slice.ends_with("- **疑點與反證**：無\n"), "{slice}");

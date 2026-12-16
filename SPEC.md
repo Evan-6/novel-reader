@@ -47,7 +47,8 @@ src/
   summary.rs                  分段摘要 plan 與 check
   lookup.rs                   range、quote、entity 檢索
   spotcheck.rs                固定種子（StdRng）抽樣與複核包產出
-prompts/                      子代理提示模板
+prompts.rs                    提示模板內嵌與安裝，include_str 內嵌 prompts/ 全部模板
+prompts/                      子代理提示模板，編譯時內嵌進執行檔
 tests/                        整合測試（含 fixture）
 ```
 
@@ -95,6 +96,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 - 產出 `state/source_report.json`：非正文章節、重號、缺號或跳號、異常短章、空章、批次篇幅例外。終端印異常摘要。
 - 範圍守衛：來源或範圍變更時預設拒絕重匯入。`--force` 僅在無已驗收批次時允許清除重匯入，有已驗收直接拒絕。清除在來源解析與驗證成功後才執行，解析失敗不刪舊資料。
 - `--append` 連載增量追加：直接餵入更新後的完整原文檔，逐章核對前段章號、標題、正文標記、座標與閱讀本雜湊，完全一致才跳過舊章，只切新章開新批次接在既有批次之後。已 `verified` 尾批即使不滿批也不重切。前段不一致拒絕並提示獨立目錄或無驗收時 `--force`。`--append` 與 `--force` 互斥（由 `clap` 參數群組強制約束）。
+- 提示模板內嵌進執行檔，`preprocess` 成功後與 `orchestrate` 派發前自動安裝到書目錄 `prompts/`，派發 brief 引用的 prompt 路徑保證存在。缺檔直接寫入內嵌版。已存在且與內嵌版不同時視為使用者改過，不默默覆寫，內嵌版另存 `prompts/<名稱>.upstream.md` 供人工比對合併，安裝訊息印到 stderr 不污染 orchestrate 的 JSON 輸出。
 
 ## 5. L1 逐批閱讀
 
@@ -160,7 +162,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 - 切片固定一節「本批退場與去向」，逐人一行，含實體 ID、章號、類型。類型 enum 包含 `死亡`、`退場`、`去向決定`、`重傷`。沒有退場明寫「無」。
 - `verify` 檢查該節存在、每行有合法實體 ID 與章號、ID 存在於 index 或本批 delta。
-- 連動 index delta：該節列出的 `死亡` 或永久 `退場` 角色，delta 必須有對應狀態更新，漏更新產出 `WARNING`。Prompt 模板同時提醒：`重傷` 與 `去向決定` 應優先更新 `delta.note`，避免記憶包狀態過時。
+- 連動 index delta：該節列出的 `死亡` 或永久 `退場` 角色，delta 必須有對應狀態更新，漏更新產出 `WARNING`。對應紀錄章號須與 exits 章號相同，不一致報錯並指出 ID 與兩個章號。同 ID 同批分章追加多筆時只比對對應事件那筆，其他追加紀錄不擋。契約詞「離開舞台」組裝與修復輸出統一用舞台，舞臺寫法輸入也認，s2tw 轉出的異體由程式收斂。Prompt 模板同時提醒：`重傷` 與 `去向決定` 應優先更新 `delta.note`，避免記憶包狀態過時。
 - 舊切片不回溯驗證，只驗新批。
 
 ### 5.6 recap 使用規範

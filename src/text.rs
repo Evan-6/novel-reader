@@ -18,6 +18,9 @@ fn converter() -> &'static ferrous_opencc::OpenCC {
 }
 
 /// 引號正規化後做 OpenCC s2tw。對齊 Python 版 core.clean。
+/// s2tw 會把契約詞「離開舞台」轉成異體「離開舞臺」，轉換後統一回舞台，
+/// 兩種輸入寫法都收斂為同一輸出。其餘契約詞經 s2tw 不變，不另設對照。
+/// 只處理契約短語，一般內文的舞臺不動，引文與批次原文仍逐字對齊。
 pub fn clean(s: &str) -> String {
     let normalized: String = s
         .chars()
@@ -29,7 +32,9 @@ pub fn clean(s: &str) -> String {
             other => other,
         })
         .collect();
-    converter().convert(&normalized)
+    converter()
+        .convert(&normalized)
+        .replace("離開舞臺", "離開舞台")
 }
 
 /// 文件正規化：OpenCC s2tw 加全半形標點與引號統一。
@@ -235,6 +240,18 @@ mod tests {
     fn s2tw_length_guard() {
         assert_eq!(clean_checked("风起了").unwrap(), "風起了");
         assert_eq!(clean("“灯”"), "「燈」");
+    }
+
+    #[test]
+    fn contract_stage_word_unified_to_wutai() {
+        // 兩種輸入寫法與簡體寫法都收斂為舞台，冪等。
+        assert_eq!(clean("離開舞台"), "離開舞台");
+        assert_eq!(clean("離開舞臺"), "離開舞台");
+        assert_eq!(clean("离开舞台"), "離開舞台");
+        assert_eq!(normalize("他離開舞臺了"), "他離開舞台了");
+        assert_eq!(normalize(&normalize("他離開舞臺了")), "他離開舞台了");
+        // 非契約短語的舞臺不動，避免改動一般內文與引文。
+        assert_eq!(clean("舞臺上燈亮了"), "舞臺上燈亮了");
     }
 
     #[test]

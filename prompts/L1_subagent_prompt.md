@@ -47,7 +47,7 @@
 
 欄位規則：
 
-- context 限正常、反諷、轉述。exits.kind 限死亡、退場、去向決定、重傷。沒有退場 exits 給空陣列。permanent 只在永久退場時 true，leave_stage 只在去向決定且明確離開當前舞台時 true，普通換場景 false。死亡或永久退場須同步在 delta 更新該實體狀態，重傷與去向決定應優先更新 delta.note。
+- context 限正常、反諷、轉述。exits.kind 限死亡、退場、去向決定、重傷。沒有退場 exits 給空陣列。permanent 只在永久退場時 true，leave_stage 只在去向決定且明確離開當前舞台時 true，普通換場景 false。死亡或永久退場須同步在 delta 更新該實體狀態，且 delta 對應紀錄 chapter 須與 exits chapter 相同，重傷與去向決定應優先更新 delta.note。
 - state 完整替換短期狀態，每項 text 40 字內，超限報錯不截斷，禁止進度日誌。state 只留局勢總覽、未解線索與本批關鍵變化，Active 只列現役者名字與一句現況，Threads 保留未解線索。精簡時不得移除綁定活躍未解或部分回收伏筆的實體，只綁定休眠伏筆的實體可移出 active。meta、recap、motifs、active、threads 的 ID 前綴依序 B、R、M、E、F 加至少三位數，E 與 F 必須對應索引。threads.status 限未解、部分回收、已解、確認誤導。
 - delta 只放本批新增、別名或狀態變更，無變更給空陣列。同批同 ID 可分章追加多筆。建卡門檻，一次性路人、背景傳說人物與普通消耗道具不建 E 卡，只在骨架提及。別名僅含截至該章已知者，事件發生時分筆記錄，勿將後來揭曉的身分寫入早期事件。note 40 字內，超限報錯不截斷。category 限 character、org、item，實體 status 限 active、inactive、dead，伏筆 status 限未解、部分回收、已解、確認誤導。
 - aliases 只放專名與馬甲，能唯一指向該實體的名稱。職稱、輩分、稱謂一律寫進 note，不要寫進 aliases，程式掃描只掃 name 與 aliases。

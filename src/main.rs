@@ -6,6 +6,7 @@ mod lookup;
 mod memory;
 mod orchestrate;
 mod preprocess;
+mod prompts;
 mod schema;
 mod spotcheck;
 mod stages;
@@ -214,6 +215,9 @@ fn run(cli: Cli) -> Result<i32> {
                 force,
                 append,
             )?;
+            for note in prompts::install()? {
+                eprintln!("{note}");
+            }
         }
         Command::Verify {
             batch,
@@ -269,6 +273,9 @@ fn run(cli: Cli) -> Result<i32> {
             stages::run(name, arg)?;
         }
         Command::Orchestrate { failed } => {
+            for note in prompts::install()? {
+                eprintln!("{note}");
+            }
             orchestrate::next_action(failed.as_deref())?;
         }
         Command::Summary { command } => match command {

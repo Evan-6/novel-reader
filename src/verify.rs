@@ -641,9 +641,9 @@ fn normalize_exit_lines(body: &[String], fixes: &mut Vec<String>) -> Vec<String>
             .find(|k| rest.contains(**k))
             .copied()
             .unwrap_or("");
-            // s2tw 把舞台轉舞臺，兩種寫法都認，輸出正體。
+            // 兩種寫法都認，輸出統一用舞台。s2tw 異體由 text::clean 收斂。
             let stage = if rest.contains("離開舞台") || rest.contains("離開舞臺") {
-                " 離開舞臺"
+                " 離開舞台"
             } else {
                 ""
             };
@@ -1211,6 +1211,48 @@ pub fn parse_exit_section(
     Ok(entries)
 }
 
+/// exits 與 delta 同 ID 同事件章號一致性。死亡須對應 dead 紀錄，
+/// 永久退場須對應 inactive 或 dead 紀錄，章號須與 exits 相同。
+/// 同 ID 同批可分章追加多筆，只要求對應事件那筆章號相同，
+/// 其他章號的追加紀錄不擋。完全缺對應紀錄時不在此報錯，
+/// 由退場連動 WARNING 處理。有紀錄但章號全不一致才報錯。
+pub fn check_exit_delta_chapters(exits: &[ExitEntry], delta: &[Value]) -> Result<()> {
+    for entry in exits {
+        let required: &[&str] = match entry.kind.as_str() {
+            "死亡" => &["dead"],
+            "退場" if entry.permanent => &["inactive", "dead"],
+            _ => continue,
+        };
+        let mut chapters: Vec<i64> = delta
+            .iter()
+            .filter(|x| {
+                str_field(x, "record_type") == "entity"
+                    && str_field(x, "id") == entry.id
+                    && required.contains(&str_field(x, "status"))
+            })
+            .filter_map(|x| int_field(x, "chapter"))
+            .collect();
+        if chapters.is_empty() || chapters.contains(&entry.chapter) {
+            continue;
+        }
+        chapters.sort_unstable();
+        chapters.dedup();
+        let actual = chapters
+            .iter()
+            .map(|c| format!("Ch. {c}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        bail!(
+            "{} exits 章號 Ch. {} 與 delta {} 紀錄章號 {actual} 不一致，請把 delta 對應事件紀錄的 chapter 改為 {}，或修正 exits 的 chapter。同 ID 其他分章追加紀錄不受影響",
+            entry.id,
+            entry.chapter,
+            required.join(" 或 "),
+            entry.chapter
+        );
+    }
+    Ok(())
+}
+
 /// 交叉檢查單一命中實體。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionHit {
@@ -1618,6 +1660,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
             .map(|x| str_field(x, "id").to_string()),
     );
     let exits = parse_exit_section(&report, &known_entities, start, end)?;
+    check_exit_delta_chapters(&exits, &delta)?;
     let mut warnings = same_name_warnings(&hist, &delta);
     for entry in &exits {
         let required: &[&str] = match entry.kind.as_str() {
@@ -1905,6 +1948,75 @@ mod tests {
         assert!(parse_exit_section(missing, &known, 1, 16).is_err());
         let no_chapter = "- **本批退場與去向**：\n  - E001 方明 死亡\n";
         assert!(parse_exit_section(no_chapter, &known, 1, 16).is_err());
+    }
+
+    fn exit_entry(id: &str, chapter: i64, kind: &str, permanent: bool) -> ExitEntry {
+        ExitEntry {
+            id: id.to_string(),
+            chapter,
+            kind: kind.to_string(),
+            permanent,
+            stage_leaving: false,
+            line: 1,
+        }
+    }
+
+    #[test]
+    fn exit_delta_chapter_mismatch_errors_with_both_chapters() {
+        let exits = vec![exit_entry("E001", 5, "死亡", false)];
+        let delta = vec![
+            json!({"record_type":"entity","id":"E001","status":"active","chapter":3}),
+            json!({"record_type":"entity","id":"E001","status":"dead","chapter":4}),
+        ];
+        let err = check_exit_delta_chapters(&exits, &delta).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("E001"), "{message}");
+        assert!(message.contains("exits 章號 Ch. 5"), "{message}");
+        assert!(message.contains("紀錄章號 Ch. 4"), "{message}");
+        assert!(message.contains("chapter 改為 5"), "{message}");
+    }
+
+    #[test]
+    fn exit_delta_chapter_match_allows_split_appends() {
+        // 同 ID 分章追加多筆，對應事件那筆章號相同即通過。
+        let exits = vec![
+            exit_entry("E001", 5, "死亡", false),
+            exit_entry("E002", 9, "退場", true),
+        ];
+        let delta = vec![
+            json!({"record_type":"entity","id":"E001","status":"active","chapter":3}),
+            json!({"record_type":"entity","id":"E001","status":"dead","chapter":5}),
+            json!({"record_type":"entity","id":"E002","status":"inactive","chapter":7}),
+            json!({"record_type":"entity","id":"E002","status":"inactive","chapter":9}),
+        ];
+        check_exit_delta_chapters(&exits, &delta).unwrap();
+        // 永久退場只有較早章號的 inactive 紀錄，章號不一致報錯。
+        let delta =
+            vec![json!({"record_type":"entity","id":"E002","status":"inactive","chapter":7})];
+        let err = check_exit_delta_chapters(&exits[1..], &delta).unwrap_err();
+        assert!(format!("{err:#}").contains("紀錄章號 Ch. 7"));
+        // 缺對應紀錄不在此報錯，交退場連動 WARNING。
+        check_exit_delta_chapters(&exits, &[]).unwrap();
+        // 非永久退場與重傷不檢查章號。
+        let exits = vec![
+            exit_entry("E001", 5, "退場", false),
+            exit_entry("E002", 6, "重傷", false),
+        ];
+        check_exit_delta_chapters(&exits, &delta).unwrap();
+    }
+
+    #[test]
+    fn normalize_slice_stage_word_unified() {
+        // 舊寫法離開舞臺經修復輸出統一用舞台，冪等。
+        let messy = "## [Batch 1 | Ch.1-3 | 離別]\n- **表層劇情骨架**：[FACT] 事件（Ch. 1）。\n- **篇章斷點訊號**：無\n- **母題變異（Delta）**：無\n- **鏡像與立場碰撞**：對照\n- **網文手藝與長線回扣**：回扣 Ch. 1 證明某事\n- **關鍵原文引證**：\n  - 「風起了。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n  - 「燈亮了。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n  - 「回家吧。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n- **本批退場與去向**：\n  - E002 李念生 Ch. 3 去向決定 離開舞臺\n- **疑點與反證**：無\n";
+        let (out, _) = normalize_slice(messy, 1, 1, 3);
+        assert!(
+            out.contains("  - E002 李念生 Ch. 3 去向決定 離開舞台"),
+            "{out}"
+        );
+        assert!(!out.contains("舞臺"), "{out}");
+        let (again, _) = normalize_slice(&out, 1, 1, 3);
+        assert_eq!(again, out);
     }
 
     fn entity(id: &str, name: &str, aliases: &[&str]) -> (String, String, BTreeSet<String>) {
