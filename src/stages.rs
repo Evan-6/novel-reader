@@ -37,12 +37,28 @@ pub fn arc_path(i: usize) -> String {
     format!("accepted/L2_arcs/arc_{i:02}.md")
 }
 
-/// batch 檔分段讀取參數，每段 40 行，offset 由 1 起跳。
-pub fn read_segments(total: usize) -> Vec<Value> {
-    (1..=total)
-        .step_by(40)
-        .map(|offset| json!({"offset": offset, "limit": 40}))
-        .collect()
+/// batch 檔分段讀取參數。每段至多 40 行且至多約 24 KiB，
+/// 長行書只看行數會被讀取工具的容量上限截斷造成行號跳號。
+pub fn read_segments(text: &str) -> Vec<Value> {
+    let mut segments = Vec::new();
+    let mut offset = 1usize;
+    let mut lines = 0usize;
+    let mut bytes = 0usize;
+    for line in text.lines() {
+        let width = line.len() + 1;
+        if lines > 0 && (lines >= 40 || bytes + width > 24 * 1024) {
+            segments.push(json!({"offset": offset, "limit": lines}));
+            offset += lines;
+            lines = 0;
+            bytes = 0;
+        }
+        lines += 1;
+        bytes += width;
+    }
+    if lines > 0 {
+        segments.push(json!({"offset": offset, "limit": lines}));
+    }
+    segments
 }
 
 /// 連續已驗收批次覆蓋的最後章號，遇未驗收批次即停。
@@ -183,7 +199,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
         &source_text,
     )?;
     let batch_lines = source_text.lines().count();
-    let segments = read_segments(batch_lines);
+    let segments = read_segments(&source_text);
     let story_span: Vec<usize> = (start..=stop)
         .filter_map(|n| story_no.get(&n).copied())
         .collect();
@@ -199,15 +215,15 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
             list.join("、")
         )
     };
-    let offsets: Vec<String> = (1..=batch_lines)
-        .step_by(40)
-        .map(|offset| offset.to_string())
+    let offsets: Vec<String> = segments
+        .iter()
+        .map(|s| format!("{}:{}", s["offset"], s["limit"]))
         .collect();
     let brief = format!(
         "你是 L1 閱讀子代理，只做 Batch {i:03}，規範章號 Ch. {start} - {stop}。{note}\
          固定三輪。第一輪平行讀入 prompts/L1_subagent_prompt.md、\
          state/rolling_state.md、{MEMORY_PACK} 與 batch 檔共 {batch_lines} 行，\
-         分 {} 段，offset {}，limit 均為 40。\
+         分 {} 段，offset:limit 依序 {}。\
          人物與伏筆狀態以記憶包卡片為準，rolling state 只看局勢總覽。\
          實體 ID 優先沿用派發資料 active_entities 的清單，\
          查不到才跑 novel-reader lookup entity 名稱，不要整份 grep index。\
@@ -525,9 +541,7 @@ pub fn finish(i: usize) -> Result<()> {
 
     let mut quotes: HashMap<String, QuoteRecord> = HashMap::new();
     for quote in schema::rows_typed::<QuoteRecord>(QUOTES)? {
-        if arc.start <= quote.chapter_id && quote.chapter_id <= arc.end {
-            quotes.insert(quote.id.clone().unwrap_or_default(), quote);
-        }
+        quotes.insert(quote.id.clone().unwrap_or_default(), quote);
     }
     let Some((body, tail)) = report.split_once("### 5.") else {
         bail!("篇章格式錯誤");
@@ -603,7 +617,7 @@ pub fn finish(i: usize) -> Result<()> {
 /// 引文佔位符間距統一。內容不增刪，修不了的留給 finish 報錯。
 fn normalize_arc_report(report: &str, arc: &ArcRecord) -> String {
     let normalized = crate::text::normalize(report);
-    let section_re = Regex::new(r"(?m)^#{2,4}\s*(\d+)\s*[.、．]\s*(.+)$").unwrap();
+    let section_re = Regex::new(r"(?m)^#{2,4}\s*(\d+)\s*[.、．。]\s*(.+)$").unwrap();
     let mut lines: Vec<String> = Vec::new();
     for line in normalized.lines() {
         if line.starts_with("## 篇章分析") {
@@ -636,18 +650,32 @@ fn normalize_arc_report(report: &str, arc: &ArcRecord) -> String {
 pub fn merge() -> Result<()> {
     let mut progress = schema::current()?;
     let manifest = schema::load_manifest()?;
+    // provisional 末篇不入 L2，也不擋 L3。總檔只合併 final 篇，
+    // 末端未完在總檔註明，避免連載中或範圍截斷的書永遠無法收尾。
+    let final_arcs: Vec<_> = progress
+        .arcs()
+        .iter()
+        .filter(|a| a.status == "final")
+        .cloned()
+        .collect();
     schema::check(
         progress.arcs.is_some()
             && progress.window_end() as usize == chapter_total(&manifest)
-            && progress
-                .arcs()
+            && !final_arcs.is_empty()
+            && final_arcs
                 .iter()
                 .all(|a| progress.l2_status(a.id) == Some("verified")),
         "仍有未完成篇章",
     )?;
     let mut parts: Vec<String> = Vec::new();
-    for arc in progress.arcs() {
+    for arc in &final_arcs {
         parts.push(schema::read(&arc_path(arc.id as usize))?);
+    }
+    for arc in progress.arcs().iter().filter(|a| a.status != "final") {
+        parts.push(format!(
+            "## 未完篇章：{}（Ch. {} - {}）\n\n本篇為 provisional，尚未完結，未入 L2 分析。核心衝突：{}",
+            arc.name, arc.start, arc.end, arc.conflict
+        ));
     }
     let mut topics: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("accepted/L3_master") {
@@ -775,17 +803,26 @@ mod tests {
 
     #[test]
     fn read_segments_steps() {
-        assert!(read_segments(0).is_empty());
-        assert_eq!(read_segments(1), vec![json!({"offset": 1, "limit": 40})]);
+        assert!(read_segments("").is_empty());
         assert_eq!(
-            read_segments(80),
+            read_segments("甲\n"),
+            vec![json!({"offset": 1, "limit": 1})]
+        );
+        let short = "甲\n".repeat(80);
+        assert_eq!(
+            read_segments(&short),
             vec![
                 json!({"offset": 1, "limit": 40}),
                 json!({"offset": 41, "limit": 40}),
             ]
         );
-        assert_eq!(read_segments(81).len(), 3);
-        assert_eq!(read_segments(81)[2]["offset"], 81);
+        // 長行依位元組預算切段，不只看行數。
+        let long = format!("{}\n", "甲".repeat(500)).repeat(40);
+        let segs = read_segments(&long);
+        assert!(segs.len() > 1);
+        assert_eq!(segs[0]["offset"], 1);
+        let total: u64 = segs.iter().map(|s| s["limit"].as_u64().unwrap()).sum();
+        assert_eq!(total, 40);
     }
 
     #[test]

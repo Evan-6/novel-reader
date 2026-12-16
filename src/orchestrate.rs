@@ -204,8 +204,10 @@ fn decide(failed: Option<&str>) -> Result<Value> {
 
     if !arcs.is_empty()
         && window_end == total
+        && arcs.iter().any(|arc| arc.status == "final")
         && arcs
             .iter()
+            .filter(|arc| arc.status == "final")
             .all(|arc| progress.l2_status(arc.id) == Some("verified"))
     {
         if progress.l3.as_deref() != Some("verified") {

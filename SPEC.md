@@ -105,7 +105,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 - 串行逐批，同一時間只處理一批，不可並行發布。
 - 每批一名閱讀子代理加一名驗證者。驗證失敗退回閱讀子代理修正，最多三輪，仍失敗停批回報。
 - 閱讀子代理固定三輪：第一輪平行讀入 prompt、rolling state、記憶包與 batch 全文分段，第二輪只寫一個條目檔 `staging/L1_batch_XXX.entries.json`，第三輪跑 `novel-reader verify --selfcheck` 並依錯誤指示改條目。禁止逐章重讀 batch，禁止整份 grep index。子代理不手寫 MD，程式由條目組裝切片、rolling state 與 index delta 三個候選檔，欄位順序、標點、換行與字形全由程式保證。組裝產物被手改也會在下次 verify 被條目覆寫，條目檔是唯一真相來源。
-- batch 讀取分段依實際行數動態生成，每段 40 行，offset 依序覆蓋全部行數，解決讀檔截斷。
+- batch 讀取分段依實際行數與位元組數動態生成，每段至多 40 行且約 24 KiB，offset:limit 依序覆蓋全部行數，避免長行被讀檔容量上限截斷。
 - 劇透上限為本批末章。不得用先驗知識或後文資訊補劇情，不得用後文別名或命運回填前文。
 
 ### 5.2 切片產出

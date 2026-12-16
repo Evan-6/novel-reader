@@ -155,15 +155,12 @@ pub fn groups(lengths: &[usize]) -> Vec<(usize, usize)> {
         let mut best: Option<(f64, usize)> = None;
         for i in j.saturating_sub(25)..j {
             let size = prefix[j] - prefix[i];
-            let penalty = 0i64.max(40000 - size as i64).max(size as i64 - 55000) as f64;
-            let cost = dp[i].0
-                + if j - i < 17 {
-                    (1000000 * (17 - (j - i))) as f64
-                } else {
-                    0.0
-                }
-                + penalty
-                + (size as i64 - 47500).unsigned_abs() as f64 / 10.0;
+            // 字數預算優先，章數只是軟偏好。長章書每章可達數萬字，
+            // 章數下限若壓過字數，一批會膨脹到數十萬字讀不完。
+            // 用相對偏差計價，短章書字數遠低於預算時章數偏好仍有效。
+            let size_dev = (size as f64 - 47500.0) / 47500.0;
+            let count_dev = 20.0 - (j - i) as f64;
+            let cost = dp[i].0 + size_dev * size_dev * 10000.0 + count_dev * count_dev * 10.0;
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best = Some((cost, i));
             }
@@ -357,7 +354,8 @@ fn ensure_index_files() -> Result<()> {
 }
 
 fn batch_is_exception(count: usize, size: usize) -> bool {
-    !(17..=25).contains(&count) || !(40000..=55000).contains(&size)
+    // 字數在預算內就不算例外，長章書章數少是正常分批。
+    !(40000..=55000).contains(&size) && !(17..=25).contains(&count) || size > 80000
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -866,6 +864,10 @@ mod tests {
         assert_eq!(groups(&[2375; 20]), vec![(1, 20)]);
         assert_eq!(groups(&vec![2375; 40]), vec![(1, 20), (21, 40)]);
         assert_eq!(groups(&[1900; 25]), vec![(1, 25)]);
+        // 長章書，字數預算優先於章數下限。
+        let long = groups(&[20000; 6]);
+        assert!(long.iter().all(|(a, b)| (b - a + 1) * 20000 <= 60000));
+        assert_eq!(long.last().unwrap().1, 6);
     }
 
     fn manifest_with(title: &str, spans: Vec<[u64; 2]>) -> Manifest {

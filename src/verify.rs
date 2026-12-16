@@ -1777,7 +1777,13 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
                 .map(|c| (chapter, text::clean(&c.title)))
         })
         .collect();
-    for hit in mention_cross_check(&text_batch, &chapter_titles, &entities, &report, &delta) {
+    for hit in mention_cross_check(
+        &text_batch,
+        &chapter_titles,
+        &entities,
+        &format!("{report}\n{state}"),
+        &delta,
+    ) {
         let warning_id = format!("mention:{}", hit.id);
         if !warnings.contains(&warning_id) {
             warnings.push(warning_id.clone());
@@ -1792,7 +1798,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
                 .join("、")
         };
         println!(
-            "WARNING {warning_id} {} {} 本批出現 {} 次於 {chapters}{}，但切片與 delta 均未提及，請補記或以 --ack 確認",
+            "WARNING {warning_id} {} {} 本批出現 {} 次於 {chapters}{}，但切片、狀態與 delta 均未提及，請補記或以 --ack 確認",
             hit.id,
             hit.name,
             hit.count,
