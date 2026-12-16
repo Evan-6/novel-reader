@@ -463,16 +463,26 @@ pub fn normalize_slice(report: &str, batch: usize, start: i64, end: i64) -> (Str
         let trimmed = line.trim();
         let mut matched: Option<(String, String)> = None;
         for field in &all_fields {
-            let variants = [
-                format!("- **{field}**："),
-                format!("- **{field}**:"),
-                format!("- {field}："),
-                format!("- {field}:"),
-                format!("**{field}**："),
-                format!("**{field}**:"),
-                format!("{field}："),
-                format!("{field}:"),
-            ];
+            // 簡體欄位名經 s2tw 後可能與契約名不同字，常見別名一併接受，
+            // 例如「篇章断点信号」轉為「篇章斷點信號」，契約名為「篇章斷點訊號」。
+            // 未辨識的節標題會被併入前一節，必須在此擋下。
+            let aliases: &[&str] = match *field {
+                "篇章斷點訊號" => &["篇章斷點信號", "篇章斷點信号"],
+                _ => &[],
+            };
+            let mut variants: Vec<String> = Vec::new();
+            for name in std::iter::once(field).chain(aliases.iter()) {
+                variants.extend([
+                    format!("- **{name}**："),
+                    format!("- **{name}**:"),
+                    format!("- {name}："),
+                    format!("- {name}:"),
+                    format!("**{name}**："),
+                    format!("**{name}**:"),
+                    format!("{name}："),
+                    format!("{name}:"),
+                ]);
+            }
             if let Some(rest) = variants
                 .iter()
                 .find_map(|v| trimmed.strip_prefix(v.as_str()))
@@ -480,7 +490,10 @@ pub fn normalize_slice(report: &str, batch: usize, start: i64, end: i64) -> (Str
                 matched = Some((field.to_string(), rest.trim().to_string()));
                 break;
             }
-            if trimmed.starts_with('#') && trimmed.trim_start_matches('#').trim() == *field {
+            if trimmed.starts_with('#')
+                && (trimmed.trim_start_matches('#').trim() == *field
+                    || aliases.contains(&trimmed.trim_start_matches('#').trim()))
+            {
                 matched = Some((field.to_string(), String::new()));
                 break;
             }
@@ -1976,6 +1989,28 @@ mod tests {
         assert!(!fixes.is_empty());
         // 冪等。
         let (again, _) = normalize_slice(&out, 1, 1, 16);
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn normalize_slice_simplified_field_name_not_merged() {
+        // 簡體「篇章断点信号」經 s2tw 變「篇章斷點信號」，與契約名「訊號」不同字。
+        // 未辨識時整節會被併入骨架同一行，驗證報報告欄位不符。
+        let messy = "## [Batch 1 | Ch.1-3 | 离别]\n- **表层剧情骨架**：[FACT] 陈长生与李念生下山远行（Ch. 1-2）。多年后陈长生回故地见空坟离去（Ch. 3）。\n- **篇章断点信号**：是（Ch. 3：时间跳跃多年）\n- **母题变异（Delta）**：[INFERENCE] 相伴由同行转为独行，靠时间流逝与故人消失转。\n- **镜像与立场碰撞**：陈长生独行对李念生追随，代价是别离。\n- **网文手艺与长线回扣**：回扣 Ch. 1 风起，证明离别早有预兆。\n- **关键原文引证**：\n  - 「风起了，我们走吧。」（Ch. 1｜说话者：陈长生｜语境：正常｜用途：启程）\n  - 「长生哥哥，等等我！」（Ch. 2｜说话者：李念生｜语境：正常｜用途：追随）\n  - 「只剩一座空坟」（Ch. 3｜说话者：旁白｜语境：正常｜用途：别离）\n- **本批退场与去向**：无\n- **疑点与反证**：无\n";
+        let (out, _) = normalize_slice(messy, 1, 1, 3);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[1].starts_with("- **表層劇情骨架**："), "{out}");
+        assert!(!lines[1].contains("篇章斷點"), "{out}");
+        assert_eq!(lines[2], "- **篇章斷點訊號**：是（Ch. 3：時間跳躍多年）");
+        for field in FIELDS.iter().chain(std::iter::once(&EXIT_FIELD)) {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("- **{field}**："))),
+                "缺節 {field}\n{out}"
+            );
+        }
+        let (again, _) = normalize_slice(&out, 1, 1, 3);
         assert_eq!(again, out);
     }
 
