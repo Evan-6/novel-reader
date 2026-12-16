@@ -10,7 +10,8 @@ use std::path::Path;
 use crate::schema::{self, BatchStatus};
 use crate::stages;
 
-const STAGING: [&str; 2] = ["staging/rolling_state.next.md", "staging/index_delta.jsonl"];
+/// 舊 MD 直寫候選三檔，僅相容讀取已在 staging 的舊候選。
+const LEGACY_STAGING: [&str; 2] = ["staging/rolling_state.next.md", "staging/index_delta.jsonl"];
 
 fn action(
     name: &str,
@@ -86,8 +87,15 @@ fn decide(failed: Option<&str>) -> Result<Value> {
             "start": pending.start,
             "end": pending.end,
         });
-        let mut staging = vec![format!("staging/L1_batch_{i:03}.md")];
-        staging.extend(STAGING.iter().map(|path| path.to_string()));
+        // 條目檔是唯一提交來源。無條目但舊三檔齊全時走相容路徑。
+        let entries = crate::entries::entries_path(i as usize);
+        let staging = if Path::new(&entries).exists() {
+            vec![entries]
+        } else {
+            let mut legacy = vec![format!("staging/L1_batch_{i:03}.md")];
+            legacy.extend(LEGACY_STAGING.iter().map(|path| path.to_string()));
+            legacy
+        };
         if staging.iter().all(|path| Path::new(path).exists()) {
             if let Some(failed) = failed.filter(|text| !text.is_empty()) {
                 return Ok(action(
@@ -97,7 +105,7 @@ fn decide(failed: Option<&str>) -> Result<Value> {
                     json!(staging),
                     json!([format!("novel-reader verify {i} --selfcheck")]),
                     &format!(
-                        "修正 Batch {i:03} 的 staging 候選檔，驗證錯誤如下：{failed}。只改 staging 三檔，修完跑自檢，不要執行 publish。"
+                        "修正 Batch {i:03} 的 staging 候選檔，驗證錯誤如下：{failed}。只改條目檔，修完跑自檢，不要執行 publish。"
                     ),
                 ));
             }

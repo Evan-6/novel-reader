@@ -1,6 +1,7 @@
 //! novel-reader CLI 入口。單一執行檔，clap subcommands。
 //! 書目錄以 --book 指定或在書目錄內執行，啟動時切換工作目錄。
 
+mod entries;
 mod lookup;
 mod memory;
 mod orchestrate;
@@ -64,6 +65,13 @@ enum Command {
         publish: bool,
         #[arg(long)]
         ack: Vec<String>,
+    },
+    /// 由條目 JSON 組裝 L1 切片、rolling state 與 index delta
+    Entries {
+        /// 批號，位置參數或 --batch 皆可
+        batch: Option<usize>,
+        #[arg(long = "batch")]
+        batch_flag: Option<usize>,
     },
     Stages {
         #[command(subcommand)]
@@ -219,6 +227,22 @@ fn run(cli: Cli) -> Result<i32> {
                 .or(batch)
                 .ok_or_else(|| anyhow::anyhow!("缺少批號，位置參數或 --batch"))?;
             verify::verify(batch, selfcheck, fix, publish, &ack)?
+        }
+        Command::Entries { batch, batch_flag } => {
+            let batch = batch_flag
+                .or(batch)
+                .ok_or_else(|| anyhow::anyhow!("缺少批號，位置參數或 --batch"))?;
+            let manifest = schema::load_manifest()?;
+            let record = manifest
+                .batches
+                .get(batch.wrapping_sub(1))
+                .ok_or_else(|| anyhow::anyhow!("批號 {batch} 不存在"))?;
+            let batch_text = schema::batch_text(record)?;
+            for fix in
+                entries::assemble(batch, record.start as i64, record.end as i64, &batch_text)?
+            {
+                println!("FIX {fix}");
+            }
         }
         Command::Stages { command } => {
             let (name, arg) = match command {

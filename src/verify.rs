@@ -641,8 +641,9 @@ fn normalize_exit_lines(body: &[String], fixes: &mut Vec<String>) -> Vec<String>
             .find(|k| rest.contains(**k))
             .copied()
             .unwrap_or("");
-            let stage = if rest.contains("離開舞台") {
-                " 離開舞台"
+            // s2tw 把舞台轉舞臺，兩種寫法都認，輸出正體。
+            let stage = if rest.contains("離開舞台") || rest.contains("離開舞臺") {
+                " 離開舞臺"
             } else {
                 ""
             };
@@ -1173,7 +1174,7 @@ pub fn parse_exit_section(
         )?;
         let chapter = chapter.unwrap_or_default();
         let permanent = body.contains("永久退場");
-        let stage_leaving = body.contains("離開舞台");
+        let stage_leaving = body.contains("離開舞台") || body.contains("離開舞臺");
         let kind = if ["死亡", "陣亡", "身亡", "喪命"]
             .iter()
             .any(|k| body.contains(k))
@@ -1538,10 +1539,14 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let b = manifest.batches[batch - 1].clone();
     let start = b.start as i64;
     let end = b.end as i64;
+    let text_batch = schema::batch_text(&b)?;
+    // 條目是唯一提交來源：有條目先驗證組裝三個候選檔，再進既有驗證。
+    // 引文逐字比對在組裝正規化之後做，簡體引文先轉正體與原文對齊。
+    // 無條目但有舊 MD 時走相容路徑，僅供已在 staging 的舊候選續跑。
+    crate::entries::assemble_if_present(batch, start, end, &text_batch)?;
     if fix || publish {
         fix_staging(batch)?;
     }
-    let text_batch = schema::batch_text(&b)?;
     schema::original(&manifest)?;
     let key = format!("L1_batch_{batch:03}.md");
     let report = schema::read(&format!("staging/{key}"))?;

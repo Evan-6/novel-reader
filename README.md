@@ -44,11 +44,12 @@ novel-reader stages next
 
 來源混有宣傳章等非正文章節時，以 `--exclude-title '宣傳章名正則'` 標記非正文，再以 `--story-limit 100` 以正文章數計上限，非正文不計入。`novel-reader stages next` 印出下一批 L1 的派發參數與可直接使用的派發 brief，brief 的 batch 分段 offset 依實際行數動態生成。匯入後想改範圍重匯入且尚無已驗收批次時，加 `--force` 清除舊匯入產物重新產生。有已驗收批次時 `--force` 會拒絕。連載來源更新變長時，直接餵入更新後的完整原文檔，用相同編碼與 `--exclude-title` 參數加 `--append` 增量追加，驗證前段一致後跳過舊章，只切新增章節並延伸 manifest 與 progress，新批次接在既有批次之後且為 pending。已 verified 的尾批即使不滿批也不重切，新章一律開新批次。不動已驗收切片、index、recap 與既有進度狀態。追加前會逐章核對新來源前段的章號、標題、正文標記、座標與閱讀本雜湊，前段不一致就拒絕，須改用獨立目錄或在無驗收時用 `--force`。
 
-匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定活躍未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與活躍未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定活躍伏筆與最近更新者。未解或部分回收伏筆的最新紀錄距離派發起始章超過 300 章（約 15 批，門檻常數 MEMORY_THREAD_DORMANT_CHAPTERS）即視為休眠伏筆，不佔完整卡片配額，也不列清單進記憶包，末尾只留一行統計。組裝記憶包時以本批原文掃描休眠實體名稱與別名，命中者自動喚醒納入卡片，其綁定的休眠伏筆連帶喚醒，喚醒者優先序最高但仍受 80 張上限約束。其餘休眠伏筆靠 lookup 按需查詢。綁定實體不再強制保留，除非同時綁定活躍伏筆、在 rolling state Active 或本批命中喚醒。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪一次寫完三個 staging 檔，第三輪跑自檢。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `novel-reader stages recap` 從既有切片重建。recap 使用規範：L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。recap 全量僅供 L1.5 分篇與人工回顧，分段摘要只按區間取對應 recap 段落，不全量載入。
+匯入時會產出 state/source_report.json，含非正文章節、重號、缺號、異常短章與批次例外，終端也會印出異常摘要。派發資料含 active_entities 現役實體清單，綁定活躍未解或部分回收伏筆的實體強制保留在清單內。dispatch 另從 index 組裝 staging/memory_pack.md 記憶包，現役實體與活躍未解伏筆各一張最新狀態卡片，上限各 80 張，超過時優先保留綁定活躍伏筆與最近更新者。未解或部分回收伏筆的最新紀錄距離派發起始章超過 300 章（約 15 批，門檻常數 MEMORY_THREAD_DORMANT_CHAPTERS）即視為休眠伏筆，不佔完整卡片配額，也不列清單進記憶包，末尾只留一行統計。組裝記憶包時以本批原文掃描休眠實體名稱與別名，命中者自動喚醒納入卡片，其綁定的休眠伏筆連帶喚醒，喚醒者優先序最高但仍受 80 張上限約束。其餘休眠伏筆靠 lookup 按需查詢。綁定實體不再強制保留，除非同時綁定活躍伏筆、在 rolling state Active 或本批命中喚醒。閱讀子代理第一輪一併讀記憶包，人物狀態以卡片為準，rolling state 只留局勢總覽與未解線索。閱讀子代理固定三輪完成一批，回報須附 verify 原始輸出尾段，統計以 verify 輸出為準。第一輪平行讀入，第二輪只寫一個條目檔 staging/L1_batch_XXX.entries.json，第三輪跑自檢。子代理不手寫 MD，程式由條目組裝切片、rolling state 與 index delta，格式源頭正確。骨架超限、混入非中文詞條會在組裝前一次列齊報錯，程式不截斷內容。發布成功會把本批標題與骨架追加到 state/recap.md，舊書目錄可用 `novel-reader stages recap` 從既有切片重建。recap 使用規範：L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。recap 全量僅供 L1.5 分篇與人工回顧，分段摘要只按區間取對應 recap 段落，不全量載入。
 
 後續批次、分篇、篇章分析與合併：
 
 ```powershell
+novel-reader entries 1
 novel-reader verify 1 --selfcheck
 novel-reader verify --batch 1 --fix --publish
 novel-reader stages window
@@ -58,7 +59,7 @@ novel-reader stages finish 1
 novel-reader stages merge
 ```
 
-`--selfcheck`、`--fix` 與發布前會先把切片、state 與 delta 跑 s2tw 與格式正規化並原地寫回，再做引文逐字比對，混入簡體字不會白白失敗。修復涵蓋標題與節標題、引文行、退場節、delta 欄位順序與型別、aliases 去重排序、note 截斷、實體類別漂移、伏筆狀態同步與關聯章號順序，逐項印 FIX。無法自動修正的錯誤會印出具體修正指示。
+`entries` 與 `verify` 會先驗條目、跑 s2tw 正規化並組裝三個候選檔，再做引文逐字比對，混入簡體字不會白白失敗。條目欄位、枚舉、字數與非中文詞條在源頭擋下，錯誤一次列齊，只改條目檔重跑。舊 MD 直寫候選僅相容讀取供在途批次續跑，新提交一律交條目。
 
 內建調度狀態機讓外部 runner 只需迴圈呼叫，輸出含下一個動作、讀寫檔清單、命令與子代理 brief。verify 失敗時把錯誤訊息以 `--failed` 傳回，下一步會是修復動作。
 

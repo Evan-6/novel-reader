@@ -40,6 +40,7 @@ src/
   text.rs                     編碼解碼（encoding_rs）、OpenCC s2tw 與標點正規化、CJK 計數、碰撞忽略
   preprocess.rs               切章、來源異常檢測、--force 與 --append
   memory.rs                   記憶包組裝、冷卻降權、aho-corasick 關鍵字喚醒
+  entries.rs                  L1 條目驗證與組裝，條目 JSON 組裝切片、state、delta
   verify.rs                   切片格式、引文座標核對、--selfcheck、--fix、提及交叉檢查、退場連動
   stages.rs                   status、next、window、arcs、packet、finish、merge、recap 重建
   orchestrate.rs              調度狀態機與動態分段 brief 生成
@@ -68,7 +69,7 @@ accepted/L1_slices/           已驗收 L1 切片
 accepted/summary.md           分段劇情摘要產出
 accepted/L2_arcs/             L2 篇章分析
 accepted/L3_master/           L3 總檔
-staging/                      未發布候選檔，含 memory_pack.md 與 summary_plan.json
+staging/                      未發布候選檔，含 L1_batch_XXX.entries.json 條目、memory_pack.md 與 summary_plan.json
 ```
 
 契約原則：
@@ -101,7 +102,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 - 串行逐批，同一時間只處理一批，不可並行發布。
 - 每批一名閱讀子代理加一名驗證者。驗證失敗退回閱讀子代理修正，最多三輪，仍失敗停批回報。
-- 閱讀子代理固定三輪：第一輪平行讀入 prompt、rolling state、記憶包與 batch 全文分段，第二輪一次寫完三個 staging 檔，第三輪跑 `novel-reader verify --selfcheck` 並修正機械錯誤。禁止逐章重讀 batch，禁止整份 grep index。
+- 閱讀子代理固定三輪：第一輪平行讀入 prompt、rolling state、記憶包與 batch 全文分段，第二輪只寫一個條目檔 `staging/L1_batch_XXX.entries.json`，第三輪跑 `novel-reader verify --selfcheck` 並依錯誤指示改條目。禁止逐章重讀 batch，禁止整份 grep index。子代理不手寫 MD，程式由條目組裝切片、rolling state 與 index delta 三個候選檔，欄位順序、標點、換行與字形全由程式保證。組裝產物被手改也會在下次 verify 被條目覆寫，條目檔是唯一真相來源。
 - batch 讀取分段依實際行數動態生成，每段 40 行，offset 依序覆蓋全部行數，解決讀檔截斷。
 - 劇透上限為本批末章。不得用先驗知識或後文資訊補劇情，不得用後文別名或命運回填前文。
 
@@ -116,6 +117,10 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - 疑點欄，來源筆誤、截斷、未確認推論如實記錄，不自行補寫
 
 骨架歸因紀律：每句只寫一個事件並標章號範圍，禁止跨事件合併主語，禁止把不同對象的行動壓成一句。
+
+條目契約：`staging/L1_batch_XXX.entries.json` 欄位為 batch、title、skeleton、breakpoint、motif、mirror、callback、quotes（text、chapter、speaker、context、purpose）、exits（id、name、chapter、kind、permanent、leave_stage）、doubts、state（meta、recap、motifs、active、threads）、delta（既有紀錄結構陣列）。未知欄位與缺欄位直接報錯。組裝前先 s2tw 正規化並回寫條目，簡繁混雜在此收斂。源頭驗證一次列齊全部問題：骨架上限 250 漢字、其他敘述欄位上限 400 漢字、title 上限 40 字、state 每項與 delta note 上限 40 字，超限報錯給具體指示，程式不截斷內容。分析文字混入非中文詞條報錯，例外只有證據標籤與模板詞、全大寫縮寫、本批原文實際出現的專名，框架不硬編碼題材詞彙。引文原句不做詞條檢查，只轉字形與批次原文逐字對齊。context、exits.kind、threads.status 為枚舉，值錯誤報錯。`novel-reader entries <N>` 可單獨組裝，`verify` 有條目時一律先組裝再驗證。
+
+舊 MD 直寫處置：明確廢棄為提交路徑，prompt、派發 brief 與 orchestrate 只認條目。verify 無條目但有舊三檔時保留相容讀取並印 LEGACY 提示，僅供已在 staging 的舊候選續跑，避免在途批次被迫重寫。理由是雙軌提交會讓真相來源分裂，組裝產物與手寫 MD 互相覆寫，格式保證失效。相容讀取是單向的，舊候選發布後下一批即走條目，不留長期雙軌。
 
 ### 5.3 記憶分層
 
@@ -139,7 +144,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 雙層品管：
 
-- 機械層 `verify`：驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。`--selfcheck`、`--fix` 與發布前一律先把切片、rolling state 與 delta 跑 s2tw 與格式正規化並原地寫回，再做引文逐字比對，子代理混入簡體字時引文先轉正體與批次原文對齊，不白白失敗退回。格式修復涵蓋全半形標點與引號、切片標題與節標題重建、節順序、引文行重建、退場節重建、章號寫法、state 標題與 ID 補零、delta 欄位順序與型別、狀態與類別同義詞、aliases 與 related_entities 去重排序、note 與 state 行超長截斷，修正逐項印 `FIX`。語意修復含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
+- 機械層 `verify`：先驗條目並組裝三個候選檔，再驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。引文逐字比對在條目正規化與組裝之後做，子代理混入簡體字時引文先轉正體與批次原文對齊，不白白失敗退回。舊 MD 相容路徑下 `--selfcheck`、`--fix` 與發布前先把切片、rolling state 與 delta 跑 s2tw 與格式正規化並原地寫回。格式修復涵蓋全半形標點與引號、切片標題與節標題重建、節順序、引文行重建、退場節重建、章號寫法、state 標題與 ID 補零、delta 欄位順序與型別、狀態與類別同義詞、aliases 與 related_entities 去重排序、note 與 state 行超長截斷，修正逐項印 `FIX`。語意修復含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
 - 警告層 `WARNING`：提及警告、同名新實體警告與退場狀態漏更新警告由驗證者判斷，確認後以 `--ack` 發布。退場、死亡、決裂、話別、託付必須補記才可確認。
 - 語意層 `novel-reader spotcheck`：固定種子（`StdRng::seed_from_u64`）deterministic 抽樣已驗收批次，產出複核包，複核子代理核對骨架與原文是否相符。抽樣結果可重現。
 - 子代理回報必須附 `verify` 原始輸出，調度者以 `verify` 輸出為準，不採信自報統計。`verify` 成功輸出含統計摘要供比對。
@@ -188,6 +193,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 單一執行檔 `novel-reader` 整合所有子命令：
 
+- `novel-reader entries [--batch <N> | <N>]`：驗證條目並組裝切片、rolling state 與 index delta 三個候選檔，verify 亦自動執行。
 - `novel-reader orchestrate`：內建調度狀態機，依 progress、staging、window、arcs、L2、L3 狀態輸出下一個動作、參數、讀寫檔、命令與子代理 brief（JSON 或 Markdown）。涵蓋 L1 read、verify、repair、L1.5、L2、L3、done、blocked。外部 runner 只需迴圈呼叫。
 - `novel-reader stages <status|next|window|arcs|packet|finish|merge|recap|report|search|bounded>`：`report <FROM> <TO>` 從 recap 組裝每 N 批彙總報告至 `reports/L1_batch_XXX-YYY.md`，標題與格式由程式保證。各層階段管理與發布交易。`search <START> <END> <WORD>` 在界內章節逐行搜尋關鍵字，輸出章號與命中行，章檔雜湊與批次內容先核對。`bounded <START> <END>` 組裝界內素材，完整覆蓋且已驗收批次給切片，其餘區間列入 reread，index 只取界內紀錄，引文逐句複驗座標，跨界批次引文去除 speaker、context、purpose 語意欄位。
 - `novel-reader lookup <range|quote|entity|supplement>`：章節檢索、引文定位與實體查詢。`entity` 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。`entity <名稱> --at <章號>` 做時間切片，只回傳在該章有效的紀錄，判定為 `valid_from`（缺值退回 `chapter`）小於等於該章，且 `valid_to` 為空或大於等於該章，canonical 取有效紀錄的最後一筆，別名與歷史一併切片，輸出附 `at` 欄位。無 `--at` 時行為不變。`supplement <ARC>` 驗證並發布 `staging/extra.jsonl` 的補引文，限 1 到 5 則，須在本篇範圍內，座標定位與去重後追加到 `index/quotes.jsonl` 並經交易發布。
@@ -204,7 +210,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 ## 10. 測試與發布紀律
 
-- `cargo test` 覆蓋匯入、s2tw 長度守衛、文件正規化、格式修復、簡體引文正規化後逐字比對、統一寫入與組裝、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）、assemble 與 check。
+- `cargo test` 覆蓋匯入、s2tw 長度守衛、文件正規化、格式修復、條目組裝格式、簡體條目正規化、骨架超限報錯不截斷、非中文詞條偵測與原文專名放行、簡體引文正規化後逐字比對、統一寫入與組裝、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）、assemble 與 check。
 - `cargo clippy --all-targets -- -D warnings` 與 `cargo fmt --check` 全過才推送。
 - 推送只加框架檔案，不帶入未追蹤書資料目錄。
 - commit 身分使用 GitHub noreply 信箱，不用私人信箱。
@@ -215,4 +221,4 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - 語意漏記無法歸零。抽查實測模式：主線事實與立場可靠，次要人物去向與狀態變化是主要漏記來源。
 - 連載書追加新章後，摘要 plan 需重跑擴充；僅先前不滿段的尾段會標記重寫，其餘已滿段舊摘要鎖定不自動失效。
 
-- 文件組合路徑盤點：preprocess 匯入、L1 發布、recap、window、memory pack、packet、spotcheck、arcs 表格、L2 finish、L3 merge、summary assemble、彙總 report 全經程式組裝與統一寫入。仍由子代理手寫的是內容本身：L1 三個 staging 候選檔、摘要分段檔、arcs 表格列、L2 篇章、L3 topic 專題。這些是語意產出無法由程式生成，但寫入與發布前一律經正規化與格式修復，格式保證不靠子代理。
+- 文件組合路徑盤點：preprocess 匯入、L1 條目組裝與發布、recap、window、memory pack、packet、spotcheck、arcs 表格、L2 finish、L3 merge、summary assemble、彙總 report 全經程式組裝與統一寫入。子代理交的是結構化內容：L1 條目 JSON、摘要分段檔、arcs 表格列、L2 篇章、L3 topic 專題。L1 切片、rolling state 與 delta 的 MD 與 jsonl 全由程式模板組裝，格式源頭正確，不靠事後修復。

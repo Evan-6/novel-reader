@@ -1,0 +1,709 @@
+//! L1 條目組裝。子代理只交結構化條目 JSON，程式組裝切片、rolling state
+//! 與 index delta 三個候選檔，欄位順序、標點、換行與字形全由程式保證。
+//! 格式錯誤在源頭擋下，不靠事後修復猜測。舊 MD 直寫只保留相容讀取，
+//! 供已在 staging 的舊候選檔續跑，新提交一律走條目。
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::schema;
+use crate::text;
+use crate::verify;
+
+/// 骨架漢字上限。prompt 要求通常 100 到 150 字，高密度可至 250 字。
+pub const SKELETON_MAX_HANZI: usize = 250;
+/// 其他敘述欄位漢字上限，擋失控灌水，不擋正常分析。
+pub const FIELD_MAX_HANZI: usize = 400;
+
+pub fn entries_path(batch: usize) -> String {
+    format!("staging/L1_batch_{batch:03}.entries.json")
+}
+
+pub fn entries_exist(batch: usize) -> bool {
+    Path::new(&entries_path(batch)).exists()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteEntry {
+    pub text: String,
+    pub chapter: i64,
+    pub speaker: String,
+    pub context: String,
+    pub purpose: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitEntry {
+    pub id: String,
+    pub name: String,
+    pub chapter: i64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub permanent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leave_stage: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateEntry {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadStateEntry {
+    pub id: String,
+    pub status: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateEntries {
+    #[serde(default)]
+    pub meta: Vec<StateEntry>,
+    #[serde(default)]
+    pub recap: Vec<StateEntry>,
+    #[serde(default)]
+    pub motifs: Vec<StateEntry>,
+    #[serde(default)]
+    pub active: Vec<StateEntry>,
+    #[serde(default)]
+    pub threads: Vec<ThreadStateEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L1Entries {
+    pub batch: usize,
+    pub title: String,
+    pub skeleton: String,
+    pub breakpoint: String,
+    pub motif: String,
+    pub mirror: String,
+    pub callback: String,
+    pub quotes: Vec<QuoteEntry>,
+    #[serde(default)]
+    pub exits: Vec<ExitEntry>,
+    pub doubts: String,
+    #[serde(default)]
+    pub state: StateEntries,
+    #[serde(default)]
+    pub delta: Vec<Value>,
+}
+
+/// 單行欄位正規化：s2tw、標點統一、空白壓成一格。換行由程式模板保證，
+/// 條目內容不帶版面。
+fn line(value: &str) -> String {
+    text::normalize(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 英文詞條偵測。分析文字應為中文，混入的英文詞多半是子代理失控產物。
+/// 例外只有三類：證據標籤與模板詞、本批原文實際出現的專名、全大寫縮寫。
+/// 不硬編碼任何題材詞彙，專名以原文為準。
+fn foreign_tokens(value: &str, batch_text: &str) -> Vec<String> {
+    const ALLOWED: [&str; 5] = ["FACT", "INFERENCE", "HYPOTHESIS", "Delta", "Ch"];
+    let mut found: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, found: &mut Vec<String>| {
+        if token.chars().count() >= 2 {
+            let word = token.clone();
+            let acronym = word.chars().all(|c| c.is_ascii_uppercase()) && word.len() <= 5;
+            if !ALLOWED.contains(&word.as_str())
+                && !acronym
+                && !batch_text.contains(&word)
+                && !found.contains(&word)
+            {
+                found.push(word);
+            }
+        }
+        token.clear();
+    };
+    for c in value.chars() {
+        if c.is_ascii_alphabetic() {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut found);
+        }
+    }
+    flush(&mut token, &mut found);
+    // 其他文字系統同理，原文明確出現者除外。引文原句不經此檢查。
+    for c in value.chars() {
+        let foreign_script = matches!(c as u32,
+0x3040..=0x30FF | 0xAC00..=0xD7AF | 0x0400..=0x04FF);
+        if foreign_script && !batch_text.contains(c) {
+            let word = c.to_string();
+            if !found.contains(&word) {
+                found.push(word);
+            }
+        }
+    }
+    found
+}
+
+fn check_foreign(field: &str, value: &str, batch_text: &str, errors: &mut Vec<String>) {
+    for token in foreign_tokens(value, batch_text) {
+        errors.push(format!(
+            "{field} 混入非中文詞條「{token}」，請改寫為中文。本批原文實際出現的專名可保留原拼寫"
+        ));
+    }
+}
+
+fn check_field(
+    field: &str,
+    value: &str,
+    max_hanzi: usize,
+    batch_text: &str,
+    errors: &mut Vec<String>,
+) {
+    if value.trim().is_empty() {
+        errors.push(format!("{field} 不可為空，無內容明寫無"));
+    }
+    let hanzi = text::hanzi_count(value);
+    if hanzi > max_hanzi {
+        errors.push(format!(
+            "{field} {hanzi} 漢字，超過上限 {max_hanzi}，請刪次要支線與修飾後重交，程式不會截斷內容"
+        ));
+    }
+    check_foreign(field, value, batch_text, errors);
+}
+
+fn valid_id(id: &str, prefix: char) -> bool {
+    id.starts_with(prefix) && id.len() > 3 && id[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// 條目正規化與源頭驗證。字形先轉正體再檢查，簡繁混雜在此收斂。
+/// 所有問題一次列齊，子代理一輪改完，不逐項往返。
+pub fn validate_and_normalize(
+    entries: &mut L1Entries,
+    batch: usize,
+    start: i64,
+    end: i64,
+    batch_text: &str,
+) -> Result<()> {
+    let mut errors: Vec<String> = Vec::new();
+    if entries.batch != batch {
+        errors.push(format!(
+            "條目 batch 為 {}，與驗證批號 {batch} 不符",
+            entries.batch
+        ));
+    }
+    entries.title = line(&entries.title)
+        .trim_matches(['[', ']'])
+        .trim()
+        .to_string();
+    entries.skeleton = line(&entries.skeleton);
+    if !["[FACT]", "[INFERENCE]", "[HYPOTHESIS]"]
+        .iter()
+        .any(|tag| entries.skeleton.starts_with(tag))
+    {
+        entries.skeleton = format!("[FACT] {}", entries.skeleton);
+    }
+    entries.breakpoint = line(&entries.breakpoint);
+    entries.motif = line(&entries.motif);
+    if entries.motif != "無"
+        && !["[FACT]", "[INFERENCE]", "[HYPOTHESIS]"]
+            .iter()
+            .any(|tag| entries.motif.starts_with(tag))
+    {
+        entries.motif = format!("[INFERENCE] {}", entries.motif);
+    }
+    entries.mirror = line(&entries.mirror);
+    entries.callback = line(&entries.callback);
+    entries.doubts = line(&entries.doubts);
+
+    if entries.title.chars().count() > 40 {
+        errors.push(format!(
+            "title {} 字，超過上限 40，請精簡為核心事件簡稱",
+            entries.title.chars().count()
+        ));
+    }
+    check_field("title", &entries.title, 40, batch_text, &mut errors);
+    check_field(
+        "skeleton 骨架",
+        &entries.skeleton,
+        SKELETON_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+    check_field(
+        "breakpoint 篇章斷點",
+        &entries.breakpoint,
+        FIELD_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+    check_field(
+        "motif 母題",
+        &entries.motif,
+        FIELD_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+    check_field(
+        "mirror 鏡像",
+        &entries.mirror,
+        FIELD_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+    check_field(
+        "callback 回扣",
+        &entries.callback,
+        FIELD_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+    check_field(
+        "doubts 疑點",
+        &entries.doubts,
+        FIELD_MAX_HANZI,
+        batch_text,
+        &mut errors,
+    );
+
+    if !(3..=8).contains(&entries.quotes.len()) {
+        errors.push(format!(
+            "quotes 共 {} 則，須為 3 到 8 則",
+            entries.quotes.len()
+        ));
+    }
+    let mut quote_texts: BTreeSet<String> = BTreeSet::new();
+    for (idx, quote) in entries.quotes.iter_mut().enumerate() {
+        let field = format!("quotes[{}]", idx + 1);
+        // 引文只轉字形不動標點，與批次原文逐字對齊。外層引號由模板加。
+        quote.text = text::clean(quote.text.trim())
+            .trim_start_matches('「')
+            .trim_end_matches('」')
+            .trim()
+            .to_string();
+        quote.speaker = line(&quote.speaker);
+        quote.context = line(&quote.context);
+        quote.purpose = line(&quote.purpose);
+        if quote.text.is_empty() || quote.speaker.is_empty() || quote.purpose.is_empty() {
+            errors.push(format!("{field} text、speaker、purpose 不可為空"));
+        }
+        if !(start..=end).contains(&quote.chapter) {
+            errors.push(format!(
+                "{field} chapter {} 超出本批 Ch. {start} - {end}",
+                quote.chapter
+            ));
+        }
+        if !["正常", "反諷", "轉述"].contains(&quote.context.as_str()) {
+            errors.push(format!(
+                "{field} context 為「{}」，須為正常、反諷或轉述",
+                quote.context
+            ));
+        }
+        if !quote_texts.insert(quote.text.clone()) {
+            errors.push(format!("{field} 引文與前則重複，須相異"));
+        }
+        check_foreign(
+            &format!("{field}.speaker"),
+            &quote.speaker,
+            batch_text,
+            &mut errors,
+        );
+        check_foreign(
+            &format!("{field}.purpose"),
+            &quote.purpose,
+            batch_text,
+            &mut errors,
+        );
+    }
+
+    for (idx, exit) in entries.exits.iter_mut().enumerate() {
+        let field = format!("exits[{}]", idx + 1);
+        exit.id = exit.id.trim().to_uppercase();
+        exit.name = line(&exit.name);
+        exit.kind = line(&exit.kind);
+        if !valid_id(&exit.id, 'E') {
+            errors.push(format!("{field} id「{}」須為 E 加至少三位數", exit.id));
+        }
+        if exit.name.is_empty() {
+            errors.push(format!("{field} name 不可為空，退場逐人點名"));
+        }
+        if !(start..=end).contains(&exit.chapter) {
+            errors.push(format!(
+                "{field} chapter {} 超出本批 Ch. {start} - {end}",
+                exit.chapter
+            ));
+        }
+        if !["死亡", "退場", "去向決定", "重傷"].contains(&exit.kind.as_str()) {
+            errors.push(format!(
+                "{field} kind 為「{}」，須為死亡、退場、去向決定或重傷",
+                exit.kind
+            ));
+        }
+        check_foreign(
+            &format!("{field}.name"),
+            &exit.name,
+            batch_text,
+            &mut errors,
+        );
+    }
+
+    let state_sections: [(&str, char, &mut Vec<StateEntry>); 4] = [
+        ("state.meta", 'B', &mut entries.state.meta),
+        ("state.recap", 'R', &mut entries.state.recap),
+        ("state.motifs", 'M', &mut entries.state.motifs),
+        ("state.active", 'E', &mut entries.state.active),
+    ];
+    let mut state_ids: BTreeSet<String> = BTreeSet::new();
+    for (field, prefix, items) in state_sections {
+        for (idx, item) in items.iter_mut().enumerate() {
+            item.id = item.id.trim().to_uppercase();
+            item.text = line(&item.text);
+            if !valid_id(&item.id, prefix) {
+                errors.push(format!(
+                    "{field}[{}] id「{}」須為 {prefix} 加至少三位數",
+                    idx + 1,
+                    item.id
+                ));
+            }
+            if !state_ids.insert(item.id.clone()) {
+                errors.push(format!("{field}[{}] id {} 重複", idx + 1, item.id));
+            }
+            if item.text.is_empty() || item.text.chars().count() > 40 {
+                errors.push(format!(
+                    "{field}[{}] text {} 字，須為 1 到 40 字，程式不會截斷",
+                    idx + 1,
+                    item.text.chars().count()
+                ));
+            }
+            check_foreign(
+                &format!("{field}[{}].text", idx + 1),
+                &item.text,
+                batch_text,
+                &mut errors,
+            );
+        }
+    }
+    for (idx, item) in entries.state.threads.iter_mut().enumerate() {
+        item.id = item.id.trim().to_uppercase();
+        item.status = line(&item.status);
+        item.text = line(&item.text);
+        if !valid_id(&item.id, 'F') {
+            errors.push(format!(
+                "state.threads[{}] id「{}」須為 F 加至少三位數",
+                idx + 1,
+                item.id
+            ));
+        }
+        if !state_ids.insert(item.id.clone()) {
+            errors.push(format!("state.threads[{}] id {} 重複", idx + 1, item.id));
+        }
+        if !["未解", "部分回收", "已解", "確認誤導"].contains(&item.status.as_str()) {
+            errors.push(format!(
+                "state.threads[{}] status 為「{}」，須為未解、部分回收、已解或確認誤導",
+                idx + 1,
+                item.status
+            ));
+        }
+        if item.text.is_empty() || item.text.chars().count() > 40 {
+            errors.push(format!(
+                "state.threads[{}] text {} 字，須為 1 到 40 字，程式不會截斷",
+                idx + 1,
+                item.text.chars().count()
+            ));
+        }
+        check_foreign(
+            &format!("state.threads[{}].text", idx + 1),
+            &item.text,
+            batch_text,
+            &mut errors,
+        );
+    }
+
+    // delta 沿用既有紀錄結構，條目化後由程式組裝 jsonl。
+    // note 超限在此報錯，不進事後截斷。英文枚舉欄位不做詞條檢查。
+    for (idx, record) in entries.delta.iter().enumerate() {
+        let field = format!("delta[{}]", idx + 1);
+        let Some(obj) = record.as_object() else {
+            errors.push(format!("{field} 須為 JSON 物件"));
+            continue;
+        };
+        if let Some(note) = obj.get("note").and_then(Value::as_str) {
+            let note = line(note);
+            if note.chars().count() > 40 {
+                errors.push(format!(
+                    "{field} note {} 字，超過上限 40，請精簡，程式不會截斷",
+                    note.chars().count()
+                ));
+            }
+        }
+        for key in ["name", "title", "note"] {
+            if let Some(value) = obj.get(key).and_then(Value::as_str) {
+                check_foreign(
+                    &format!("{field}.{key}"),
+                    &line(value),
+                    batch_text,
+                    &mut errors,
+                );
+            }
+        }
+        if let Some(aliases) = obj.get("aliases").and_then(Value::as_array) {
+            for alias in aliases.iter().filter_map(Value::as_str) {
+                check_foreign(
+                    &format!("{field}.aliases"),
+                    &line(alias),
+                    batch_text,
+                    &mut errors,
+                );
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "條目驗證失敗，共 {} 項。只改 {} 後重跑 selfcheck，不要手寫 MD。\n{}",
+            errors.len(),
+            entries_path(batch),
+            errors.join("\n")
+        )
+    }
+}
+
+/// 由條目組裝切片 MD。模板固定，節順序、標點與換行全由程式保證。
+pub fn render_slice(entries: &L1Entries, batch: usize, start: i64, end: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "### [Batch {batch:03} | Ch. {start} - {end} | {}]\n",
+        entries.title
+    ));
+    out.push_str(&format!("- **表層劇情骨架**：{}\n", entries.skeleton));
+    out.push_str(&format!("- **篇章斷點訊號**：{}\n", entries.breakpoint));
+    out.push_str(&format!("- **母題變異（Delta）**：{}\n", entries.motif));
+    out.push_str(&format!("- **鏡像與立場碰撞**：{}\n", entries.mirror));
+    out.push_str(&format!("- **網文手藝與長線回扣**：{}\n", entries.callback));
+    out.push_str("- **關鍵原文引證**：\n");
+    for quote in &entries.quotes {
+        out.push_str(&format!(
+            "  - 「{}」（Ch. {}｜說話者：{}｜語境：{}｜用途：{}）\n",
+            quote.text, quote.chapter, quote.speaker, quote.context, quote.purpose
+        ));
+    }
+    if entries.exits.is_empty() {
+        out.push_str("- **本批退場與去向**：無\n");
+    } else {
+        out.push_str("- **本批退場與去向**：\n");
+        for exit in &entries.exits {
+            let kind = if exit.kind == "退場" && exit.permanent {
+                "永久退場"
+            } else {
+                exit.kind.as_str()
+            };
+            let stage = if exit.leave_stage {
+                " 離開舞臺"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  - {} {} Ch. {} {}{}\n",
+                exit.id, exit.name, exit.chapter, kind, stage
+            ));
+        }
+    }
+    out.push_str(&format!("- **疑點與反證**：{}\n", entries.doubts));
+    out
+}
+
+/// 由條目組裝 rolling state MD，五節標題與順序固定。
+pub fn render_state(state: &StateEntries) -> String {
+    let mut out = String::new();
+    for (title, items) in [
+        ("Meta", &state.meta),
+        ("Recap", &state.recap),
+        ("Motifs", &state.motifs),
+        ("Active", &state.active),
+    ] {
+        out.push_str(&format!("# {title}\n"));
+        for item in items {
+            out.push_str(&format!("- {} {}\n", item.id, item.text));
+        }
+    }
+    out.push_str("# Threads\n");
+    for item in &state.threads {
+        out.push_str(&format!("- {} [{}] {}\n", item.id, item.status, item.text));
+    }
+    out
+}
+
+/// 讀條目、驗證正規化、組裝三個候選檔並回寫正規化後條目。
+/// 條目檔是唯一真相來源，組裝產物被手改也會在下次 verify 被覆寫。
+pub fn assemble(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<Vec<String>> {
+    let path = entries_path(batch);
+    let raw = schema::read(&path)?;
+    let mut entries: L1Entries = serde_json::from_str(&raw).with_context(|| {
+format!(
+"{path} 不是合法條目 JSON，請依 prompts/L1_subagent_prompt.md 的條目結構修正欄位名與型別"
+)
+})?;
+    validate_and_normalize(&mut entries, batch, start, end, batch_text)?;
+    let mut delta = entries.delta.clone();
+    let delta_fixes = verify::normalize_delta(&mut delta);
+    entries.delta = delta.clone();
+    schema::write_document(&path, &schema::dump_typed(&entries))?;
+    // 組裝產物已正規化，直接原子寫入。經文件正規化會壓掉引文行縮排。
+    schema::write(
+        &format!("staging/L1_batch_{batch:03}.md"),
+        &render_slice(&entries, batch, start, end),
+    )?;
+    schema::write(
+        "staging/rolling_state.next.md",
+        &render_state(&entries.state),
+    )?;
+    schema::write_document("staging/index_delta.jsonl", &schema::lines(&delta))?;
+    let mut fixes = vec![format!(
+        "條目已組裝 staging/L1_batch_{batch:03}.md、rolling_state.next.md、index_delta.jsonl"
+    )];
+    fixes.extend(delta_fixes);
+    Ok(fixes)
+}
+
+/// verify 入口整合：有條目先組裝，沒有條目但有舊 MD 時走相容路徑並明示。
+/// 回傳是否走條目路徑。
+pub fn assemble_if_present(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<bool> {
+    if entries_exist(batch) {
+        for fix in assemble(batch, start, end, batch_text)? {
+            println!("FIX {fix}");
+        }
+        Ok(true)
+    } else {
+        if Path::new(&format!("staging/L1_batch_{batch:03}.md")).exists() {
+            println!(
+                "LEGACY staging/L1_batch_{batch:03}.md 為舊 MD 直寫候選，僅相容讀取。新提交請改交 {} 條目",
+                entries_path(batch)
+            );
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample() -> L1Entries {
+        serde_json::from_value(json!({
+"batch": 1,
+"title": "风起离别",
+"skeleton": "陈长生下山远行（Ch. 1-2）。多年后回故地见空坟离去（Ch. 3）。",
+"breakpoint": "是（Ch. 3：时间跳跃）",
+"motif": "相伴由同行转为独行，靠时间流逝转。",
+"mirror": "陈长生独行对李念生追随。",
+"callback": "回扣 Ch. 1 风起，证明离别早有预兆。",
+"quotes": [
+{"text": "风起了，我们走吧。", "chapter": 1, "speaker": "陈长生", "context": "正常", "purpose": "启程"},
+{"text": "长生哥哥，等等我！", "chapter": 2, "speaker": "李念生", "context": "正常", "purpose": "追随"},
+{"text": "只剩一座空坟", "chapter": 3, "speaker": "旁白", "context": "正常", "purpose": "别离"}
+],
+"exits": [
+{"id": "E002", "name": "李念生", "chapter": 3, "kind": "去向决定", "leave_stage": true}
+],
+"doubts": "无",
+"state": {
+"meta": [{"id": "B001", "text": "测试书"}],
+"active": [{"id": "E001", "text": "陈长生独行"}],
+"threads": [{"id": "F001", "status": "未解", "text": "空坟来历"}]
+},
+"delta": [
+{"record_type": "entity", "id": "E001", "name": "陈长生", "aliases": [], "category": "character", "status": "active", "chapter": 1, "note": "独行"}
+]
+}))
+.unwrap()
+    }
+
+    const BATCH_TEXT: &str = "陳長生說風起了。李念生追上來。多年後只剩一座空墳。";
+
+    #[test]
+    fn assemble_renders_fixed_template_and_traditional() {
+        let mut entries = sample();
+        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap();
+        let slice = render_slice(&entries, 1, 1, 3);
+        let lines: Vec<&str> = slice.lines().collect();
+        assert_eq!(lines[0], "### [Batch 001 | Ch. 1 - 3 | 風起離別]");
+        assert!(
+            lines[1].starts_with("- **表層劇情骨架**：[FACT] 陳長生下山遠行"),
+            "{slice}"
+        );
+        assert!(lines[2].starts_with("- **篇章斷點訊號**：是"), "{slice}");
+        assert!(
+            slice.contains(
+                "  - 「風起了，我們走吧。」（Ch. 1｜說話者：陳長生｜語境：正常｜用途：啟程）"
+            ),
+            "{slice}"
+        );
+        assert!(
+            slice.contains("  - E002 李念生 Ch. 3 去向決定 離開舞臺"),
+            "{slice}"
+        );
+        assert!(slice.ends_with("- **疑點與反證**：無\n"), "{slice}");
+        // 簡體全數收斂為正體。
+        assert!(
+            !slice.contains('风') && !slice.contains('长') && !slice.contains('离'),
+            "{slice}"
+        );
+        let state = render_state(&entries.state);
+        assert!(state.starts_with("# Meta\n- B001 測試書\n# Recap\n# Motifs\n# Active\n- E001 陳長生獨行\n# Threads\n- F001 [未解] 空墳來歷\n"), "{state}");
+    }
+
+    #[test]
+    fn skeleton_over_limit_errors_without_truncation() {
+        let mut entries = sample();
+        entries.skeleton = "字".repeat(SKELETON_MAX_HANZI + 1);
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("超過上限 250"), "{message}");
+        assert!(message.contains("不會截斷"), "{message}");
+        // 原文不被程式截斷。
+        assert_eq!(text::hanzi_count(&entries.skeleton), SKELETON_MAX_HANZI + 1);
+    }
+
+    #[test]
+    fn foreign_tokens_rejected_but_original_proper_name_allowed() {
+        let mut entries = sample();
+        entries.skeleton = "瘟疫 plague 蔓延，Paths 分岔，Upper清觀失守（Ch. 1）。".to_string();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("plague"), "{message}");
+        assert!(message.contains("Paths"), "{message}");
+        assert!(message.contains("Upper"), "{message}");
+        // 原文實際出現的專名與證據標籤放行。
+        let mut entries = sample();
+        entries.skeleton = "[FACT] Alice 入城（Ch. 1）。".to_string();
+        validate_and_normalize(&mut entries, 1, 1, 3, "Alice 入城。").unwrap();
+    }
+
+    #[test]
+    fn entry_schema_rejects_unknown_field_and_bad_enums() {
+        let bad = json!({"batch": 1, "title": "x", "skeleton": "y", "breakpoint": "無",
+"motif": "無", "mirror": "無", "callback": "無", "quotes": [], "doubts": "無",
+"extra": true});
+        assert!(serde_json::from_value::<L1Entries>(bad).is_err());
+        let mut entries = sample();
+        entries.quotes[0].context = "一般".to_string();
+        entries.exits[0].kind = "消失".to_string();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("context"), "{message}");
+        assert!(message.contains("kind"), "{message}");
+    }
+}

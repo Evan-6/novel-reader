@@ -211,7 +211,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
          人物與伏筆狀態以記憶包卡片為準，rolling state 只看局勢總覽。\
          實體 ID 優先沿用派發資料 active_entities 的清單，\
          查不到才跑 novel-reader lookup entity 名稱，不要整份 grep index。\
-         第二輪一次寫完三個 staging 候選檔。\
+         第二輪只寫一個條目檔 staging/L1_batch_{i:03}.entries.json，不要手寫 MD，程式組裝切片、state 與 delta。\
          第三輪跑 novel-reader verify {i} --selfcheck 並修正剩餘問題。\
          劇透上限 Ch. {stop}，禁止逐行逐章重讀 batch，不執行 publish。\
          完成後回報已讀章號與 batch 檔最後行號，並附 verify --selfcheck 原始輸出尾段，\
@@ -240,9 +240,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
             ],
             "read_segments": segments,
             "write": [
-                format!("staging/L1_batch_{i:03}.md"),
-                "staging/rolling_state.next.md",
-                "staging/index_delta.jsonl",
+                crate::entries::entries_path(i),
             ],
             "verify_command": format!(
                 "novel-reader verify {i} --selfcheck && novel-reader verify {i}"

@@ -307,3 +307,88 @@ fn summary_assemble_normalizes_segments() {
     assert!(summary.starts_with("## Ch. 1-10\n風"), "{summary}");
     assert!(!summary.contains("999"), "{summary}");
 }
+
+fn stage_entries(book: &Path, skeleton: &str) {
+    let entries = serde_json::json!({
+        "batch": 1,
+        "title": "风起测试",
+        "skeleton": skeleton,
+        "breakpoint": "无",
+        "motif": "风由起转为灯亮，靠夜幕转。",
+        "mirror": "方明入城对小方等待。",
+        "callback": "回扣 Ch. 1 风起，证明归途已定。",
+        "quotes": [
+            {"text": "风起了……", "chapter": 1, "speaker": "旁白", "context": "正常", "purpose": "映照"},
+            {"text": "灯亮了。😀", "chapter": 1, "speaker": "旁白", "context": "正常", "purpose": "映照"},
+            {"text": "回家吧。", "chapter": 1, "speaker": "旁白", "context": "正常", "purpose": "映照"}
+        ],
+        "exits": [],
+        "doubts": "无",
+        "state": {
+            "active": [{"id": "E001", "text": "方明入城"}],
+            "threads": [{"id": "F001", "status": "未解", "text": "灯"}]
+        },
+        "delta": [
+            {"record_type": "entity", "id": "E001", "name": "方明", "aliases": ["小方", "阿明"], "category": "character", "status": "active", "chapter": 1, "note": "入城"},
+            {"record_type": "foreshadowing", "id": "F001", "title": "灯", "status": "未解", "chapter": 1, "related_entities": ["E001"], "note": "来历"}
+        ]
+    });
+    write(
+        &book.join("staging/L1_batch_001.entries.json"),
+        &serde_json::to_string_pretty(&entries).unwrap(),
+    );
+}
+
+#[test]
+fn entries_assemble_verify_publish() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    // 簡體條目提交，程式組裝 MD 並正規化，引文逐字比對在正規化後做。
+    stage_entries(book, "方明入城（Ch. 1）。风起灯亮，众人回家。");
+    let out = run_ok(book, &["entries", "1"]);
+    assert!(out.contains("條目已組裝"), "{out}");
+    let slice = std::fs::read_to_string(book.join("staging/L1_batch_001.md")).unwrap();
+    assert!(slice.starts_with("### [Batch 001 | Ch. 1 - "), "{slice}");
+    assert!(slice.contains("| 風起測試]\n"), "{slice}");
+    assert!(slice.contains("  - 「風起了……」"), "{slice}");
+    assert!(slice.contains("- **本批退場與去向**：無\n"), "{slice}");
+    assert!(!slice.contains('风'), "{slice}");
+    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
+    assert!(out.contains("checked"), "{out}");
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    let accepted =
+        std::fs::read_to_string(book.join("accepted/L1_slices/L1_batch_001.md")).unwrap();
+    assert!(accepted.contains("風起"), "{accepted}");
+    // 條目檔回寫為正體，組裝產物與條目一致。
+    let entries = std::fs::read_to_string(book.join("staging/L1_batch_001.entries.json")).unwrap();
+    assert!(!entries.contains('风'), "{entries}");
+}
+
+#[test]
+fn entries_reject_foreign_tokens_and_overlong_skeleton() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    stage_entries(book, "瘟疫 plague 蔓延，Paths 分岔（Ch. 1）。");
+    let out = run(book, &["verify", "1", "--selfcheck"]);
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("plague"), "{combined}");
+    assert!(combined.contains("Paths"), "{combined}");
+    // 骨架超限報錯，內容不被截斷組裝。
+    stage_entries(book, &"字".repeat(251));
+    let out = run(book, &["verify", "1", "--selfcheck"]);
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(combined.contains("超過上限 250"), "{combined}");
+    assert!(!book.join("staging/L1_batch_001.md").exists());
+}
