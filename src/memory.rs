@@ -323,6 +323,8 @@ mod tests {
             status: "active".to_string(),
             chapter,
             note: format!("{name}的狀態"),
+            valid_from: None,
+            valid_to: None,
             extra: BTreeMap::new(),
         }
     }
@@ -336,6 +338,8 @@ mod tests {
             chapter,
             related_entities: related.iter().map(|e| e.to_string()).collect(),
             note: "尚未回收".to_string(),
+            valid_from: None,
+            valid_to: None,
             extra: BTreeMap::new(),
         }
     }

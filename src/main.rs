@@ -151,6 +151,9 @@ enum LookupCommand {
     },
     Entity {
         name: String,
+        /// 只回傳在該章有效的紀錄，判定 valid_from 與 valid_to 區間。
+        #[arg(long)]
+        at: Option<u64>,
     },
     Supplement {
         arc: usize,
@@ -249,7 +252,7 @@ fn run(cli: Cli) -> Result<i32> {
                 text,
                 encoding,
             } => lookup::quote(&file, chapter, &text, &encoding)?,
-            LookupCommand::Entity { name } => lookup::entity(&name)?,
+            LookupCommand::Entity { name, at } => lookup::entity(&name, at)?,
             LookupCommand::Supplement { arc } => lookup::supplement(arc)?,
         },
         Command::Spotcheck { seed, count } => {

@@ -255,8 +255,26 @@ pub struct EntityRecord {
     pub status: String,
     pub chapter: u64,
     pub note: String,
+    /// 時序有效起點。publish 時缺值自動填 chapter，舊紀錄缺欄位視為 chapter。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<u64>,
+    /// 時序有效終點。publish 時不填，留待查詢推導或回填腳本處理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl EntityRecord {
+    /// 有效起點，缺 valid_from 時退回 chapter，向後相容舊 index。
+    pub fn effective_valid_from(&self) -> u64 {
+        self.valid_from.unwrap_or(self.chapter)
+    }
+
+    /// 該章是否落在有效區間內，valid_to 為 None 視為尚未結束。
+    pub fn is_valid_at(&self, at: u64) -> bool {
+        self.effective_valid_from() <= at && self.valid_to.is_none_or(|to| to >= at)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -268,8 +286,28 @@ pub struct ThreadRecord {
     pub chapter: u64,
     pub related_entities: Vec<String>,
     pub note: String,
+    /// 時序有效起點。publish 時缺值自動填 chapter，舊紀錄缺欄位視為 chapter。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<u64>,
+    /// 時序有效終點。publish 時不填，留待查詢推導或回填腳本處理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<u64>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+// 伏筆尚無時間切片查詢入口，時序判定與 EntityRecord 對稱保留。
+#[allow(dead_code)]
+impl ThreadRecord {
+    /// 有效起點，缺 valid_from 時退回 chapter，向後相容舊 index。
+    pub fn effective_valid_from(&self) -> u64 {
+        self.valid_from.unwrap_or(self.chapter)
+    }
+
+    /// 該章是否落在有效區間內，valid_to 為 None 視為尚未結束。
+    pub fn is_valid_at(&self, at: u64) -> bool {
+        self.effective_valid_from() <= at && self.valid_to.is_none_or(|to| to >= at)
+    }
 }
 
 /// 實體與伏筆的合併檢視，供 hist 與 last 表使用。
@@ -540,6 +578,36 @@ mod tests {
                 .unwrap()
                 .contains("custom_stage")
         );
+    }
+
+    #[test]
+    fn temporal_fields_backward_compatible() {
+        // 舊 index 紀錄無 valid_from 與 valid_to，應可反序列化且不寫出欄位。
+        let old_entity = r#"{"record_type":"entity","id":"E001","name":"甲","aliases":[],"category":"character","status":"active","chapter":10,"note":"x"}"#;
+        let entity: EntityRecord = serde_json::from_str(old_entity).unwrap();
+        assert_eq!(entity.valid_from, None);
+        assert_eq!(entity.valid_to, None);
+        assert_eq!(entity.effective_valid_from(), 10);
+        assert!(entity.is_valid_at(10));
+        assert!(!entity.is_valid_at(9));
+        let round = serde_json::to_string(&entity).unwrap();
+        assert!(!round.contains("valid_from"));
+        assert!(!round.contains("valid_to"));
+        let old_thread = r#"{"record_type":"foreshadowing","id":"F001","title":"線","status":"未解","chapter":20,"related_entities":["E001"],"note":"x"}"#;
+        let thread: ThreadRecord = serde_json::from_str(old_thread).unwrap();
+        assert_eq!(thread.effective_valid_from(), 20);
+        assert!(thread.is_valid_at(100));
+        // 明確區間以 valid_from 與 valid_to 判定，邊界含入。
+        let bounded = r#"{"record_type":"entity","id":"E001","name":"甲","aliases":[],"category":"character","status":"active","chapter":10,"note":"x","valid_from":12,"valid_to":30}"#;
+        let bounded: EntityRecord = serde_json::from_str(bounded).unwrap();
+        assert!(!bounded.is_valid_at(11));
+        assert!(bounded.is_valid_at(12));
+        assert!(bounded.is_valid_at(30));
+        assert!(!bounded.is_valid_at(31));
+        let round = serde_json::to_string(&bounded).unwrap();
+        assert!(round.contains("\"valid_from\":12"));
+        assert!(round.contains("\"valid_to\":30"));
+        assert!(!bounded.extra.contains_key("valid_from"));
     }
 
     fn json_value(n: i64) -> Value {

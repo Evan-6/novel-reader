@@ -854,6 +854,24 @@ pub fn archive(
     Ok(kept)
 }
 
+/// publish 時補時序起點，缺 valid_from 者填 chapter，已填者不覆寫。
+fn fill_valid_from_entities(records: &mut [EntityRecord]) {
+    for record in records {
+        if record.valid_from.is_none() {
+            record.valid_from = Some(record.chapter);
+        }
+    }
+}
+
+/// publish 時補時序起點，缺 valid_from 者填 chapter，已填者不覆寫。
+fn fill_valid_from_threads(records: &mut [ThreadRecord]) {
+    for record in records {
+        if record.valid_from.is_none() {
+            record.valid_from = Some(record.chapter);
+        }
+    }
+}
+
 /// 發布交易。寫入切片、rolling state、index 追加與 recap 追加，
 /// 更新 progress 後經 schema::publish 一次套用。
 /// progress 的 appearances 與 warnings 由 verify 先寫入，本函數負責
@@ -888,20 +906,23 @@ pub fn publish_batch(
         read_or_empty(QUOTES)? + &schema::lines_typed(quotes),
     );
     // delta 發布寫入 index 前轉強型別，欄位漂移在此報錯而非寫入。
-    let entities: Vec<EntityRecord> = delta
+    // valid_from 缺值自動填 chapter，valid_to 不填，下一筆紀錄尚未出現。
+    let mut entities: Vec<EntityRecord> = delta
         .iter()
         .filter(|x| str_field(x, "record_type") == "entity")
         .map(|x| Ok(serde_json::from_value(x.clone())?))
         .collect::<Result<_>>()?;
+    fill_valid_from_entities(&mut entities);
     changes.insert(
         ENTITY.to_string(),
         read_or_empty(ENTITY)? + &schema::lines_typed(&entities),
     );
-    let threads: Vec<ThreadRecord> = delta
+    let mut threads: Vec<ThreadRecord> = delta
         .iter()
         .filter(|x| str_field(x, "record_type") == "foreshadowing")
         .map(|x| Ok(serde_json::from_value(x.clone())?))
         .collect::<Result<_>>()?;
+    fill_valid_from_threads(&mut threads);
     changes.insert(
         THREAD.to_string(),
         read_or_empty(THREAD)? + &schema::lines_typed(&threads),
@@ -1369,5 +1390,26 @@ mod tests {
         assert!(mention_cross_check(text, &titles, &entities, "E001 入城", &[]).is_empty());
         let delta = vec![json!({"record_type": "entity", "id": "E001"})];
         assert!(mention_cross_check(text, &titles, &entities, "未點名", &delta).is_empty());
+    }
+
+    #[test]
+    fn publish_fills_valid_from_from_chapter() {
+        let mut entities: Vec<EntityRecord> = serde_json::from_value(json!([
+            {"record_type":"entity","id":"E001","name":"甲","aliases":[],"category":"character","status":"active","chapter":10,"note":"x"},
+            {"record_type":"entity","id":"E002","name":"乙","aliases":[],"category":"character","status":"active","chapter":20,"note":"y","valid_from":15}
+        ]))
+        .unwrap();
+        fill_valid_from_entities(&mut entities);
+        assert_eq!(entities[0].valid_from, Some(10));
+        assert_eq!(entities[0].valid_to, None);
+        // 已填 valid_from 者不覆寫。
+        assert_eq!(entities[1].valid_from, Some(15));
+        let mut threads: Vec<ThreadRecord> = serde_json::from_value(json!([
+            {"record_type":"foreshadowing","id":"F001","title":"線","status":"未解","chapter":30,"related_entities":[],"note":"z"}
+        ]))
+        .unwrap();
+        fill_valid_from_threads(&mut threads);
+        assert_eq!(threads[0].valid_from, Some(30));
+        assert_eq!(threads[0].valid_to, None);
     }
 }

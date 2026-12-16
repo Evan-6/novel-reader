@@ -75,6 +75,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 - `progress.json` 是唯一進度依據。批次狀態只有 `pending` 與 `verified`（強型別 enum），已驗收不可回退。
 - `index/*.jsonl` 是 append-only 事件紀錄。實體與伏筆的最新狀態取最後一筆，不修改歷史紀錄；所有讀寫皆透過 `serde_json` 強型別反序列化驗證。
+- 實體與伏筆紀錄含時序欄位 `valid_from` 與 `valid_to`，皆為可選章號。publish 寫入 index 時，缺 `valid_from` 自動填該筆 `chapter`，`valid_to` 不填，因為下一筆紀錄尚未出現，留待查詢推導或回填腳本處理。舊 index 無此二欄位可直接讀取，判定時 `valid_from` 缺值退回 `chapter`，`valid_to` 缺值視為尚未結束。
 - `staging/` 是候選區。未經驗證發布的內容不算產出，重跑可覆蓋。
 - 章號一律指輸入順序的規範章號（`u32`，1-based）。來源重號、缺號、宣傳章造成的偏移記錄在 `source_report.json`，不自行補寫缺失內容。
 - 狀態與索引寫入一律採**原子寫入（write temp + rename）**，避免中斷造成 JSON 損毀。
@@ -188,7 +189,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 - `novel-reader orchestrate`：內建調度狀態機，依 progress、staging、window、arcs、L2、L3 狀態輸出下一個動作、參數、讀寫檔、命令與子代理 brief（JSON 或 Markdown）。涵蓋 L1 read、verify、repair、L1.5、L2、L3、done、blocked。外部 runner 只需迴圈呼叫。
 - `novel-reader stages <status|next|window|arcs|packet|finish|merge|recap|search|bounded>`：各層階段管理與發布交易。`search <START> <END> <WORD>` 在界內章節逐行搜尋關鍵字，輸出章號與命中行，章檔雜湊與批次內容先核對。`bounded <START> <END>` 組裝界內素材，完整覆蓋且已驗收批次給切片，其餘區間列入 reread，index 只取界內紀錄，引文逐句複驗座標，跨界批次引文去除 speaker、context、purpose 語意欄位。
-- `novel-reader lookup <range|quote|entity|supplement>`：章節檢索、引文定位與實體查詢。`entity` 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。`supplement <ARC>` 驗證並發布 `staging/extra.jsonl` 的補引文，限 1 到 5 則，須在本篇範圍內，座標定位與去重後追加到 `index/quotes.jsonl` 並經交易發布。
+- `novel-reader lookup <range|quote|entity|supplement>`：章節檢索、引文定位與實體查詢。`entity` 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。`entity <名稱> --at <章號>` 做時間切片，只回傳在該章有效的紀錄，判定為 `valid_from`（缺值退回 `chapter`）小於等於該章，且 `valid_to` 為空或大於等於該章，canonical 取有效紀錄的最後一筆，別名與歷史一併切片，輸出附 `at` 欄位。無 `--at` 時行為不變。`supplement <ARC>` 驗證並發布 `staging/extra.jsonl` 的補引文，限 1 到 5 則，須在本篇範圍內，座標定位與去重後追加到 `index/quotes.jsonl` 並經交易發布。
 - `novel-reader recover`：套用未完成的 `.transaction` 發布交易並刪除交易檔。存在 `.transaction` 時其他命令拒絕執行，先跑 `recover` 恢復同一發布。
 - `novel-reader summary <plan|check>`：分段摘要規劃與漢字容差檢查。
 - `novel-reader spotcheck`：固定種子語意抽樣。

@@ -86,9 +86,10 @@ plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、�
 novel-reader lookup range raw/book.txt 1 5 --encoding gb18030
 novel-reader lookup quote raw/book.txt 1 "閱讀版原句" --encoding gb18030
 novel-reader lookup entity 角色名稱或別名
+novel-reader lookup entity 角色名稱或別名 --at 500
 ```
 
-entity 查詢回傳 canonical 最新紀錄、首次出現章號、全部別名與歷史狀態變化。查不到會列出相近名稱候選。
+entity 查詢回傳 canonical 最新紀錄、首次出現章號、全部別名與歷史狀態變化。查不到會列出相近名稱候選。加 `--at <章號>` 做時間切片，只回傳在該章有效的紀錄，依紀錄的 `valid_from` 與 `valid_to` 時序欄位判定，`valid_from` 缺值退回該筆 `chapter`，`valid_to` 缺值視為尚未結束，canonical 取有效紀錄的最後一筆。publish 寫入 index 時缺 `valid_from` 會自動填 `chapter`，`valid_to` 不填，舊 index 無此二欄位可直接查詢。
 
 輔助命令：
 

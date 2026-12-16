@@ -169,7 +169,17 @@ fn close_matches(query: &str, names: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub fn entity(name: &str) -> Result<()> {
+/// 時間切片，取在該章有效的紀錄。valid_from 缺值退回 chapter，
+/// valid_to 為 None 視為尚未結束。回傳順序與 index 一致，
+/// 最後一筆即該章當下的有效狀態。
+fn valid_at(group: &[EntityRecord], at: u64) -> Vec<&EntityRecord> {
+    group
+        .iter()
+        .filter(|record| record.is_valid_at(at))
+        .collect()
+}
+
+pub fn entity(name: &str, at: Option<u64>) -> Result<()> {
     let records: Vec<EntityRecord> = schema::rows_typed(ENTITY)?;
     // 依 id 分組並保留首次出現順序，對齊 Python dict 行為。
     let mut by_id: Vec<(String, Vec<EntityRecord>)> = Vec::new();
@@ -222,15 +232,24 @@ pub fn entity(name: &str) -> Result<()> {
     }
     let mut out: Vec<Value> = Vec::new();
     for (id, group) in hits {
+        // 有 --at 時只取該章有效的紀錄，canonical 為有效紀錄的最後一筆，
+        // 別名與歷史一併切片，避免未來資訊洩漏。無 --at 時全量回傳。
+        let sliced: Vec<&EntityRecord> = match at {
+            Some(at) => valid_at(group, at),
+            None => group.iter().collect(),
+        };
+        if sliced.is_empty() {
+            continue;
+        }
         let mut aliases: Vec<String> = Vec::new();
-        for record in group {
+        for record in &sliced {
             for candidate in names_of(record) {
                 if !aliases.contains(&candidate) {
                     aliases.push(candidate);
                 }
             }
         }
-        let history: Vec<Value> = group
+        let history: Vec<Value> = sliced
             .iter()
             .map(|record| {
                 json!({
@@ -243,17 +262,20 @@ pub fn entity(name: &str) -> Result<()> {
             .collect();
         out.push(json!({
             "id": id,
-            "canonical": serde_json::to_value(&group[group.len() - 1]).unwrap_or_default(),
-            "first_chapter": group[0].chapter,
+            "canonical": serde_json::to_value(sliced[sliced.len() - 1]).unwrap_or_default(),
+            "first_chapter": sliced[0].chapter,
             "aliases": aliases,
             "history": history,
         }));
     }
-    let data = json!({
-        "found": true,
+    let mut data = json!({
+        "found": !out.is_empty(),
         "query": name,
         "entities": out,
     });
+    if let Some(at) = at {
+        data["at"] = json!(at);
+    }
     print!("{}", schema::dump(&data));
     Ok(())
 }
@@ -366,6 +388,52 @@ mod tests {
         assert!(is_header("第１２回 標題"));
         assert!(!is_header("他走進第一章的房間"));
         assert!(!is_header("序章"));
+    }
+
+    fn entity_record(chapter: u64, status: &str, valid_to: Option<u64>) -> EntityRecord {
+        EntityRecord {
+            record_type: "entity".to_string(),
+            id: "E001".to_string(),
+            name: "甲".to_string(),
+            aliases: Vec::new(),
+            category: "character".to_string(),
+            status: status.to_string(),
+            chapter,
+            note: status.to_string(),
+            valid_from: Some(chapter),
+            valid_to,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn valid_at_time_slice() {
+        // 舊紀錄缺 valid_from 時退回 chapter 判定。
+        let mut legacy = entity_record(10, "active", None);
+        legacy.valid_from = None;
+        let group = vec![
+            legacy,
+            entity_record(50, "inactive", Some(80)),
+            entity_record(100, "dead", None),
+        ];
+        // 首次出現前無有效紀錄。
+        assert!(valid_at(&group, 9).is_empty());
+        // 中段只回傳已生效且未結束者，最後一筆為當下狀態。
+        let at60: Vec<&str> = valid_at(&group, 60)
+            .iter()
+            .map(|record| record.status.as_str())
+            .collect();
+        assert_eq!(at60, vec!["active", "inactive"]);
+        // valid_to 邊界含入，過期後排除。
+        assert_eq!(valid_at(&group, 80).len(), 2);
+        let at90: Vec<&str> = valid_at(&group, 90)
+            .iter()
+            .map(|record| record.status.as_str())
+            .collect();
+        assert_eq!(at90, vec!["active"]);
+        // 後段 canonical 為最新有效紀錄。
+        let at150 = valid_at(&group, 150);
+        assert_eq!(at150[at150.len() - 1].status, "dead");
     }
 
     #[test]
