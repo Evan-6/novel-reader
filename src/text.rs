@@ -1,4 +1,4 @@
-//! 文字層：編碼解碼、OpenCC s2t、CJK 計數、引文壓縮定位。
+//! 文字層：編碼解碼、OpenCC s2tw、CJK 計數、引文壓縮定位。
 
 use anyhow::{Result, bail};
 use std::sync::OnceLock;
@@ -12,12 +12,12 @@ pub fn scannable(name: &str) -> bool {
 fn converter() -> &'static ferrous_opencc::OpenCC {
     static CC: OnceLock<ferrous_opencc::OpenCC> = OnceLock::new();
     CC.get_or_init(|| {
-        ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2t)
-            .expect("ferrous-opencc s2t 字典載入失敗")
+        ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2tw)
+            .expect("ferrous-opencc s2tw 字典載入失敗")
     })
 }
 
-/// 引號正規化後做 OpenCC s2t。對齊 Python 版 core.clean。
+/// 引號正規化後做 OpenCC s2tw。對齊 Python 版 core.clean。
 pub fn clean(s: &str) -> String {
     let normalized: String = s
         .chars()
@@ -32,12 +32,12 @@ pub fn clean(s: &str) -> String {
     converter().convert(&normalized)
 }
 
-/// s2t 轉換並守衛長度不變。座標以 Unicode scalar 計，
+/// s2tw 轉換並守衛長度不變。座標以 Unicode scalar 計，
 /// 轉換前後 chars().count() 變動即錯誤停止，確保座標 1:1 對齊。
 pub fn clean_checked(s: &str) -> Result<String> {
     let out = clean(s);
     if out.chars().count() != s.chars().count() {
-        bail!("s2t 長度變動，無法安全對齊");
+        bail!("s2tw 長度變動，無法安全對齊");
     }
     Ok(out)
 }
@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn s2t_length_guard() {
+    fn s2tw_length_guard() {
         assert_eq!(clean_checked("风起了").unwrap(), "風起了");
         assert_eq!(clean("“灯”"), "「燈」");
     }

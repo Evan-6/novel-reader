@@ -37,7 +37,7 @@ Cargo.toml                    單一 crate 或 workspace，產出二進位檔 no
 src/
   main.rs                     CLI 入口（clap subcommands）
   schema.rs                   serde 強型別契約（Manifest, Progress, EntityRecord, ForeshadowingRecord, QuoteRecord, SummaryPlan）
-  text.rs                     編碼解碼（encoding_rs）、OpenCC s2t 轉換、CJK 計數、碰撞忽略
+  text.rs                     編碼解碼（encoding_rs）、OpenCC s2tw 轉換、CJK 計數、碰撞忽略
   preprocess.rs               切章、來源異常檢測、--force 與 --append
   memory.rs                   記憶包組裝、冷卻降權、aho-corasick 關鍵字喚醒
   verify.rs                   切片格式、引文座標核對、--selfcheck、--fix、提及交叉檢查、退場連動
@@ -86,7 +86,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 行為：
 
 - 以 `encoding_rs` 解碼來源 TXT（預設支援 UTF-8 / GB18030 自動或指定解碼）。
-- 切章並以純 Rust OpenCC `s2t` 產生繁體閱讀本。**長度不變守衛**：逐章檢查轉換前後 Unicode scalar count（`chars().count()`），若發生長度變動則立即回傳錯誤停止，確保 `raw/` 與閱讀本座標 1:1 對齊。
+- 切章並以純 Rust OpenCC `s2tw` 產生繁體閱讀本。**長度不變守衛**：逐章檢查轉換前後 Unicode scalar count（`chars().count()`），若發生長度變動則立即回傳錯誤停止，確保 `raw/` 與閱讀本座標 1:1 對齊。
 - 非正文章節以 `--exclude-title` 正則標記。空章自動標記非正文並記錄。`--story-limit` 以正文章數計上限，非正文不計入。
 - 每批約 20 章、約 4.5 萬字。批次範圍、章節座標與每章 SHA-256 雜湊寫入 `state/manifest.json`。
 - 產出 `state/source_report.json`：非正文章節、重號、缺號或跳號、異常短章、空章、批次篇幅例外。終端印異常摘要。
@@ -202,7 +202,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 ## 10. 測試與發布紀律
 
-- `cargo test` 覆蓋匯入、s2t 長度守衛、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）與 check。
+- `cargo test` 覆蓋匯入、s2tw 長度守衛、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）與 check。
 - `cargo clippy --all-targets -- -D warnings` 與 `cargo fmt --check` 全過才推送。
 - 推送只加框架檔案，不帶入未追蹤書資料目錄。
 - commit 身分使用 GitHub noreply 信箱，不用私人信箱。
