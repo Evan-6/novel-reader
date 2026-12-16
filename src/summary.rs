@@ -125,7 +125,7 @@ pub fn plan(
         unverified_story_chapters: unverified as u64,
         extra: Default::default(),
     };
-    schema::write(PLAN, &schema::dump_typed(&data))?;
+    schema::write_document(PLAN, &schema::dump_typed(&data))?;
     println!(
         "{} 段，總目標 {} 字，覆蓋 Ch. {} - {}（正文 {} 章）",
         data.segments.len(),
@@ -191,6 +191,82 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
         }
     );
     Ok(if ok { 0 } else { 1 })
+}
+
+/// 摘要組裝統一走程式：讀 staging/summary_segments/segment_*.md 分段檔，
+/// 依 plan 段序組裝、正規化標題與字形、段間空一行，寫入 accepted/summary.md。
+/// 子代理只寫分段內容，不手拼整份摘要。分段檔可含或不含標題行。
+pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
+    let data = schema::load_typed::<SummaryPlan>(plan_path)?;
+    let mut parts: Vec<String> = Vec::new();
+    for segment in &data.segments {
+        let path = format!("{segments_dir}/segment_{:03}.md", segment.segment);
+        let raw = schema::read(&path)?;
+        let body = strip_segment_heading(&raw);
+        parts.push(format!(
+            "## Ch. {}-{}\n{}",
+            segment.start,
+            segment.end,
+            body.trim()
+        ));
+    }
+    let assembled = parts.join("\n\n") + "\n";
+    schema::write_document(out, &assembled)?;
+    println!(
+        "已組裝 {} 段摘要至 {out}，字形與標題格式由程式保證",
+        data.segments.len()
+    );
+    check_summary(out, plan_path)
+}
+
+/// 去除分段檔自帶標題行，標題一律由 plan 重建。
+fn strip_segment_heading(raw: &str) -> String {
+    let mut lines = raw.lines();
+    match lines.next() {
+        Some(first) if heading().is_match(first.trim()) => lines.collect::<Vec<_>>().join("\n"),
+        _ => raw.to_string(),
+    }
+}
+
+/// 摘要格式修復：正規化字形與標點，標題依 plan 順序重建，段間空一行。
+/// 段數與 plan 不符時不重建標題，只正規化並交給 check 報錯。
+pub fn fix_summary(file: &str, plan_path: &str) -> Result<Vec<String>> {
+    let data = schema::load_typed::<SummaryPlan>(plan_path)?;
+    let content = schema::read(file)?;
+    let normalized = text::normalize(&content);
+    let heads: Vec<_> = heading().captures_iter(&normalized).collect();
+    let mut fixes = Vec::new();
+    if normalized != content {
+        fixes.push("摘要已跑 s2tw 與標點正規化".to_string());
+    }
+    let rebuilt = if heads.len() == data.segments.len() {
+        let mut parts: Vec<String> = Vec::new();
+        for (index, captures) in heads.iter().enumerate() {
+            let whole = captures.get(0).expect("標題比對必有整體範圍");
+            let body_end = heads
+                .get(index + 1)
+                .and_then(|next| next.get(0))
+                .map_or(normalized.len(), |next| next.start());
+            let segment = &data.segments[index];
+            parts.push(format!(
+                "## Ch. {}-{}\n{}",
+                segment.start,
+                segment.end,
+                normalized[whole.end()..body_end].trim()
+            ));
+        }
+        fixes.push("摘要標題已依 plan 重建，段間空一行".to_string());
+        parts.join("\n\n") + "\n"
+    } else {
+        normalized
+    };
+    if rebuilt != content {
+        schema::write_document(file, &rebuilt)?;
+    }
+    for fix in &fixes {
+        println!("FIX {fix}");
+    }
+    Ok(fixes)
 }
 
 #[cfg(test)]

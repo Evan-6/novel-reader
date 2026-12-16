@@ -37,7 +37,7 @@ Cargo.toml                    單一 crate 或 workspace，產出二進位檔 no
 src/
   main.rs                     CLI 入口（clap subcommands）
   schema.rs                   serde 強型別契約（Manifest, Progress, EntityRecord, ForeshadowingRecord, QuoteRecord, SummaryPlan）
-  text.rs                     編碼解碼（encoding_rs）、OpenCC s2tw 轉換、CJK 計數、碰撞忽略
+  text.rs                     編碼解碼（encoding_rs）、OpenCC s2tw 與標點正規化、CJK 計數、碰撞忽略
   preprocess.rs               切章、來源異常檢測、--force 與 --append
   memory.rs                   記憶包組裝、冷卻降權、aho-corasick 關鍵字喚醒
   verify.rs                   切片格式、引文座標核對、--selfcheck、--fix、提及交叉檢查、退場連動
@@ -79,6 +79,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - `staging/` 是候選區。未經驗證發布的內容不算產出，重跑可覆蓋。
 - 章號一律指輸入順序的規範章號（`u32`，1-based）。來源重號、缺號、宣傳章造成的偏移記錄在 `source_report.json`，不自行補寫缺失內容。
 - 狀態與索引寫入一律採**原子寫入（write temp + rename）**，避免中斷造成 JSON 損毀。
+- **統一文件寫入**：所有產出文件經 `schema::write_document` 或交易發布 `schema::publish` 寫入，依路徑自動正規化。Markdown 跑 s2tw 加全半形標點與引號統一，引號內文只轉字形不動標點，引文與批次原文逐字對齊。JSON 與 JSONL 只轉字串值，鍵名與結構不動。閱讀本只做 s2tw 不動標點與座標。`raw/` 原始檔與 `progress.json` 永遠不正規化。子代理只管內容，格式與字形由程式保證。
 
 ## 4. `preprocess` 匯入
 
@@ -138,7 +139,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 雙層品管：
 
-- 機械層 `verify`：驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。`--selfcheck` 供閱讀子代理自檢，`--fix` 自動修正機械錯誤（包含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序）。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
+- 機械層 `verify`：驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。`--selfcheck`、`--fix` 與發布前一律先把切片、rolling state 與 delta 跑 s2tw 與格式正規化並原地寫回，再做引文逐字比對，子代理混入簡體字時引文先轉正體與批次原文對齊，不白白失敗退回。格式修復涵蓋全半形標點與引號、切片標題與節標題重建、節順序、引文行重建、退場節重建、章號寫法、state 標題與 ID 補零、delta 欄位順序與型別、狀態與類別同義詞、aliases 與 related_entities 去重排序、note 與 state 行超長截斷，修正逐項印 `FIX`。語意修復含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
 - 警告層 `WARNING`：提及警告、同名新實體警告與退場狀態漏更新警告由驗證者判斷，確認後以 `--ack` 發布。退場、死亡、決裂、話別、託付必須補記才可確認。
 - 語意層 `novel-reader spotcheck`：固定種子（`StdRng::seed_from_u64`）deterministic 抽樣已驗收批次，產出複核包，複核子代理核對骨架與原文是否相符。抽樣結果可重現。
 - 子代理回報必須附 `verify` 原始輸出，調度者以 `verify` 輸出為準，不採信自報統計。`verify` 成功輸出含統計摘要供比對。
@@ -170,14 +171,14 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - 規格：每 X 章 Y 字，預設每 10 章 500 字，密度約每章 50 字，壓縮比約 60 比 1。
 - `novel-reader summary plan`：參數 `--chapters-per-segment`、`--words-per-segment`、`--tolerance`，預設 10、500、0.1。只涵蓋已驗收批次覆蓋的正文章節，依正文章數切段，尾段不足時目標字數按比例縮小。產出 `staging/summary_plan.json`，每段含段號、章號起訖、正文章數、目標字數、上下限與涵蓋批次。容差非對稱，下限為目標 65%，上限為目標加容差，慢節奏段落不逼複讀灌水。
 - 連載追加銜接規則：`--append` 追加新章並重跑 `summary plan` 時，**僅將先前不滿段的舊尾段標記為需重寫（併入新滿段）**，其餘已滿段的舊摘要段落鎖定不動。
-- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段標題格式為 `## Ch. 起-訖`。禁止段尾重複前文事件，禁止評論性結語，純劇情摘要。跨段只寫該段章號範圍事件，分輪生成須讀上一輪尾段避開重演。段內嚴格時間順序，禁止段尾倒敘補丁與相鄰句複讀。
-- `novel-reader summary check`：逐段計漢字數（只計 CJK Unified Ideographs 區段），與 plan 對照段數、章號範圍與容差。超出容差以非零 exit code 報錯，生成迴圈靠它壓縮或補細節到容差內。
+- 生成：素材只用對應批次 L1 切片與 recap 對應區間，不讀原文。人物首次登場交代身分，段間不重複介紹。每段寫入 `staging/summary_segments/segment_NNN.md`，`novel-reader summary assemble` 依 plan 組裝為 `accepted/summary.md`，標題 `## Ch. 起-訖`、段間空行與字形由程式保證，不靠子代理手拼。禁止段尾重複前文事件，禁止評論性結語，純劇情摘要。跨段只寫該段章號範圍事件，分輪生成須讀上一輪尾段避開重演。段內嚴格時間順序，禁止段尾倒敘補丁與相鄰句複讀。
+- `novel-reader summary check [--fix]`：逐段計漢字數（只計 CJK Unified Ideographs 區段），與 plan 對照段數、章號範圍與容差。`--fix` 先正規化字形標點並依 plan 重建標題再檢查。超出容差以非零 exit code 報錯，生成迴圈靠它壓縮或補細節到容差內。
 - 產出 `accepted/summary.md`。總量隨書長自然放大，不做全書固定字數壓縮。
 
 ## 7. L1.5、L2、L3
 
-- L1.5 分篇：只依 L1 切片與斷點訊號分篇，區分 `final` 與 `provisional`，連續覆蓋全書章號。
-- L2 逐篇分析：每篇五節，局勢演進、主題辯證、人物鏡像對照、母題演化、精選原文庫。交界段先補讀界內原文再寫，引文經 `stages finish` 從原文複驗填入。
+- L1.5 分篇：只依 L1 切片與斷點訊號分篇，區分 `final` 與 `provisional`，連續覆蓋全書章號。`stages arcs` 接受章號寫法與狀態同義詞變體，發布的是程式重建的正規表格。
+- L2 逐篇分析：每篇五節，局勢演進、主題辯證、人物鏡像對照、母題演化、精選原文庫。交界段先補讀界內原文再寫。`stages finish` 先正規化字形、篇章標題與節標題並原地寫回，引文佔位符經原文複驗填入正體原句後發布。
 - L2.5 跨篇專題按需執行。
 - L3 是 `stages merge` 產出總檔後的界內問答能力，不是獨立生產階段。回答須附篇名、章號與引文證據，區分文本事實、轉述、推論與假說。有閱讀上限時只使用界內資料。
 
@@ -188,10 +189,10 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 單一執行檔 `novel-reader` 整合所有子命令：
 
 - `novel-reader orchestrate`：內建調度狀態機，依 progress、staging、window、arcs、L2、L3 狀態輸出下一個動作、參數、讀寫檔、命令與子代理 brief（JSON 或 Markdown）。涵蓋 L1 read、verify、repair、L1.5、L2、L3、done、blocked。外部 runner 只需迴圈呼叫。
-- `novel-reader stages <status|next|window|arcs|packet|finish|merge|recap|search|bounded>`：各層階段管理與發布交易。`search <START> <END> <WORD>` 在界內章節逐行搜尋關鍵字，輸出章號與命中行，章檔雜湊與批次內容先核對。`bounded <START> <END>` 組裝界內素材，完整覆蓋且已驗收批次給切片，其餘區間列入 reread，index 只取界內紀錄，引文逐句複驗座標，跨界批次引文去除 speaker、context、purpose 語意欄位。
+- `novel-reader stages <status|next|window|arcs|packet|finish|merge|recap|report|search|bounded>`：`report <FROM> <TO>` 從 recap 組裝每 N 批彙總報告至 `reports/L1_batch_XXX-YYY.md`，標題與格式由程式保證。各層階段管理與發布交易。`search <START> <END> <WORD>` 在界內章節逐行搜尋關鍵字，輸出章號與命中行，章檔雜湊與批次內容先核對。`bounded <START> <END>` 組裝界內素材，完整覆蓋且已驗收批次給切片，其餘區間列入 reread，index 只取界內紀錄，引文逐句複驗座標，跨界批次引文去除 speaker、context、purpose 語意欄位。
 - `novel-reader lookup <range|quote|entity|supplement>`：章節檢索、引文定位與實體查詢。`entity` 回傳 canonical 最新紀錄、首次章號、全部別名與歷史變化，查不到列相近候選。`entity <名稱> --at <章號>` 做時間切片，只回傳在該章有效的紀錄，判定為 `valid_from`（缺值退回 `chapter`）小於等於該章，且 `valid_to` 為空或大於等於該章，canonical 取有效紀錄的最後一筆，別名與歷史一併切片，輸出附 `at` 欄位。無 `--at` 時行為不變。`supplement <ARC>` 驗證並發布 `staging/extra.jsonl` 的補引文，限 1 到 5 則，須在本篇範圍內，座標定位與去重後追加到 `index/quotes.jsonl` 並經交易發布。
 - `novel-reader recover`：套用未完成的 `.transaction` 發布交易並刪除交易檔。存在 `.transaction` 時其他命令拒絕執行，先跑 `recover` 恢復同一發布。
-- `novel-reader summary <plan|check>`：分段摘要規劃與漢字容差檢查。
+- `novel-reader summary <plan|assemble|check>`：分段摘要規劃、程式組裝與漢字容差檢查。
 - `novel-reader spotcheck`：固定種子語意抽樣。
 - 外部 runner 可用 workflow 逐批派發閱讀與驗證子代理，驗證失敗自動退回修正最多三輪，WARNING 必須由驗證者判斷後才發布。
 
@@ -203,7 +204,7 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 
 ## 10. 測試與發布紀律
 
-- `cargo test` 覆蓋匯入、s2tw 長度守衛、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）與 check。
+- `cargo test` 覆蓋匯入、s2tw 長度守衛、文件正規化、格式修復、簡體引文正規化後逐字比對、統一寫入與組裝、驗證、派發、記憶包、冷卻喚醒、共用泛稱過濾、提及交叉檢查、退場連動、append、摘要 plan（含尾段銜接）、assemble 與 check。
 - `cargo clippy --all-targets -- -D warnings` 與 `cargo fmt --check` 全過才推送。
 - 推送只加框架檔案，不帶入未追蹤書資料目錄。
 - commit 身分使用 GitHub noreply 信箱，不用私人信箱。
@@ -213,3 +214,5 @@ staging/                      未發布候選檔，含 memory_pack.md 與 summar
 - 80 張卡上限在超長篇後期會省略次要實體，靠喚醒與 `lookup` 補查，不保證全覆蓋。
 - 語意漏記無法歸零。抽查實測模式：主線事實與立場可靠，次要人物去向與狀態變化是主要漏記來源。
 - 連載書追加新章後，摘要 plan 需重跑擴充；僅先前不滿段的尾段會標記重寫，其餘已滿段舊摘要鎖定不自動失效。
+
+- 文件組合路徑盤點：preprocess 匯入、L1 發布、recap、window、memory pack、packet、spotcheck、arcs 表格、L2 finish、L3 merge、summary assemble、彙總 report 全經程式組裝與統一寫入。仍由子代理手寫的是內容本身：L1 三個 staging 候選檔、摘要分段檔、arcs 表格列、L2 篇章、L3 topic 專題。這些是語意產出無法由程式生成，但寫入與發布前一律經正規化與格式修復，格式保證不靠子代理。

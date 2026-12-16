@@ -103,7 +103,7 @@ pub fn spotcheck(seed: u64, count: usize) -> Result<Value> {
         "items": items,
         "brief": "你是語意複核子代理。逐批核對切片骨架是否與章節標題、首行摘要及新增實體與伏筆相符。骨架提到的事件、人物去向與因果若與章節內容不符，逐項回報批號、章號與不符之處。相符就回報相符，不要重寫切片，不要讀本批以外的正文。",
     });
-    schema::write("staging/spotcheck_packet.json", &schema::dump(&packet))?;
+    schema::write_document("staging/spotcheck_packet.json", &schema::dump(&packet))?;
     println!(
         "{} batches sampled with seed {seed} to staging/spotcheck_packet.json",
         packet["count"]

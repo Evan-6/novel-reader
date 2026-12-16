@@ -277,7 +277,7 @@ pub fn recap() -> Result<usize> {
             batch.id, batch.start, batch.end,
         ));
     }
-    schema::write("state/recap.md", &parts.join("\n"))?;
+    schema::write_document("state/recap.md", &parts.join("\n"))?;
     println!("{} batches in state/recap.md", parts.len());
     Ok(parts.len())
 }
@@ -302,7 +302,7 @@ pub fn window() -> Result<()> {
             parts.push(slice.lines().take(3).collect::<Vec<_>>().join("\n"));
         }
     }
-    schema::write("staging/window.md", &parts.join("\n\n"))
+    schema::write_document("staging/window.md", &parts.join("\n\n")).map(|_| ())
 }
 
 /// 驗證 staging/arcs.md 分篇表並發布，已定篇章不可改動。
@@ -311,14 +311,14 @@ pub fn arcs() -> Result<()> {
     let manifest = schema::load_manifest()?;
     let end = verified_through(&manifest, &progress);
     window()?;
-    let table = schema::read("staging/arcs.md")?;
+    let table = crate::text::normalize(&schema::read("staging/arcs.md")?);
     let old: Vec<ArcRecord> = progress
         .arcs()
         .iter()
         .filter(|a| a.status == "final")
         .cloned()
         .collect();
-    let span_pattern = Regex::new(r"^Ch\. (\d+) - (\d+)$").unwrap();
+    let span_pattern = Regex::new(r"^Ch\.?\s*(\d+)\s*-\s*(\d+)$").unwrap();
     let mut result: Vec<ArcRecord> = Vec::new();
     let mut start = 1usize;
     for row in table.trim().lines().skip(2) {
@@ -348,16 +348,27 @@ pub fn arcs() -> Result<()> {
             .as_ref()
             .map(|m| m[2].parse::<usize>().unwrap_or_default())
             .unwrap_or_default();
+        // 編號寫法與狀態同義詞由程式修，名稱主題保留子代理原意。
+        let name = {
+            let theme = name
+                .trim_start_matches("Arc")
+                .trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+                .trim_start_matches(['・', '·', '-', '：', ':'])
+                .trim();
+            format!("Arc {i:02}・{theme}")
+        };
+        let status = match status.as_str() {
+            "final" | "定稿" | "已定" | "完成" => "final".to_string(),
+            "provisional" | "暫定" | "未定" => "provisional".to_string(),
+            other => other.to_string(),
+        };
         schema::check(
-            name.starts_with(&format!("Arc {i:02}・"))
-                && span_start == Some(start)
-                && start <= stop
-                && stop <= end,
-            "分篇編號或區間不連續",
+            span_start == Some(start) && start <= stop && stop <= end,
+            format!("分篇區間不連續，期望 Ch. {start} 起，實際 {span}"),
         )?;
         schema::check(
             status == "final" || (status == "provisional" && stop == end),
-            "未定篇只限末段",
+            "未定篇只限末段，狀態須為 final 或 provisional",
         )?;
         result.push(ArcRecord {
             id: i as u64,
@@ -384,7 +395,7 @@ pub fn arcs() -> Result<()> {
     progress.arcs = Some(result);
     progress.window_end = Some(end as u64);
     progress.l1_5 = Some("verified".to_string());
-    let mut changes = BTreeMap::from([(ARCS.to_string(), table)]);
+    let mut changes = BTreeMap::from([(ARCS.to_string(), canonical_arcs_table(progress.arcs()))]);
     schema::publish(&mut changes, &progress)
 }
 
@@ -475,7 +486,7 @@ pub fn packet(i: usize) -> Result<()> {
         json!("")
     };
     data["master"] = json!(schema::read(MASTER)?);
-    schema::write(&format!("staging/packet_{i:02}.json"), &schema::dump(&data))
+    schema::write_document(&format!("staging/packet_{i:02}.json"), &schema::dump(&data)).map(|_| ())
 }
 
 /// 驗證篇章分析格式與錨點，精選引文佔位符以原文複驗後填入並發布。
@@ -483,7 +494,12 @@ pub fn finish(i: usize) -> Result<()> {
     let mut progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let arc = arc(i, &progress)?;
-    let report = schema::read(&format!("staging/arc_{i:02}.md"))?;
+    let raw_report = schema::read(&format!("staging/arc_{i:02}.md"))?;
+    let report = normalize_arc_report(&raw_report, &arc);
+    if report != raw_report {
+        schema::write_document(&format!("staging/arc_{i:02}.md"), &report)?;
+        println!("FIX L2 篇章已正規化字形、標題與節標題格式");
+    }
     let sections = Regex::new(r"(?m)^### (\d+)\.").unwrap();
     let numbers: Vec<&str> = sections
         .captures_iter(&report)
@@ -585,6 +601,39 @@ pub fn finish(i: usize) -> Result<()> {
     schema::publish(&mut changes, &progress)
 }
 
+/// L2 篇章格式正規化：字形標點、篇章標題與五節標題由程式重建，
+/// 引文佔位符間距統一。內容不增刪，修不了的留給 finish 報錯。
+fn normalize_arc_report(report: &str, arc: &ArcRecord) -> String {
+    let normalized = crate::text::normalize(report);
+    let section_re = Regex::new(r"(?m)^#{2,4}\s*(\d+)\s*[.、．]\s*(.+)$").unwrap();
+    let mut lines: Vec<String> = Vec::new();
+    for line in normalized.lines() {
+        if line.starts_with("## 篇章分析") {
+            continue;
+        }
+        if let Some(caps) = section_re.captures(line.trim()) {
+            lines.push(format!("### {}. {}", &caps[1], caps[2].trim()));
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    let placeholder_re = Regex::new(r"^\s*[-*•]\s*\{\{\s*(Q\d+-\d+)\s*\}\}\s*(.+)$").unwrap();
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| match placeholder_re.captures(line) {
+            Some(caps) => format!("- {{{{{}}}}} {}", &caps[1], caps[2].trim()),
+            None => line.clone(),
+        })
+        .collect();
+    format!(
+        "## 篇章分析：{}（Ch. {} - {}）\n{}\n",
+        arc.name,
+        arc.start,
+        arc.end,
+        lines.join("\n").trim()
+    )
+}
+
 /// 全篇驗收後合併 L2 篇章與 L3 專題為總檔。
 pub fn merge() -> Result<()> {
     let mut progress = schema::current()?;
@@ -621,6 +670,57 @@ pub fn merge() -> Result<()> {
         parts.join("\n\n"),
     )]);
     schema::publish(&mut changes, &progress)
+}
+
+/// 彙總報告統一由程式產生：取 recap 對應批段落組裝，
+/// 標題、批號與章號範圍格式由程式保證，不靠調度者手拼。
+pub fn report(from: usize, to: usize) -> Result<String> {
+    let manifest = schema::load_manifest()?;
+    schema::check(
+        1 <= from && from <= to && to <= manifest.batches.len(),
+        "報告批號範圍越界",
+    )?;
+    let recap = schema::read("state/recap.md")?;
+    let mut parts: Vec<String> = Vec::new();
+    for batch in from..=to {
+        let marker = format!("## Batch {batch:03} ");
+        let Some(start) = recap.find(&marker) else {
+            bail!("recap 缺 Batch {batch:03} 段落，先跑 stages recap 重建");
+        };
+        let rest = &recap[start..];
+        let end = rest[marker.len()..]
+            .find("\n## Batch ")
+            .map(|pos| marker.len() + pos)
+            .unwrap_or(rest.len());
+        parts.push(rest[..end].trim().to_string());
+    }
+    let first = &manifest.batches[from - 1];
+    let last = &manifest.batches[to - 1];
+    let content = format!(
+        "# L1 彙總報告 Batch {from:03}-{to:03}（Ch. {} - {}）\n\n{}\n",
+        first.start,
+        last.end,
+        parts.join("\n\n")
+    );
+    let path = format!("reports/L1_batch_{from:03}-{to:03}.md");
+    schema::write_document(&path, &content)?;
+    println!("{path}");
+    Ok(path)
+}
+
+/// 分篇表正規化重建：欄位間距、章號寫法與狀態同義詞統一，
+/// 發布的是程式重建的表格，不是子代理手拼原文。
+fn canonical_arcs_table(arcs: &[ArcRecord]) -> String {
+    let mut out = String::from(
+        "| Arc ID 與主題命名 | 章節區間 | 切分依據 | 核心衝突一句話概括 | 狀態 |\n| :--- | :--- | :--- | :--- | :--- |\n",
+    );
+    for arc in arcs {
+        out.push_str(&format!(
+            "| {} | Ch. {} - {} | {} | {} | {} |\n",
+            arc.name, arc.start, arc.end, arc.reason, arc.conflict, arc.status
+        ));
+    }
+    out
 }
 
 /// 界內關鍵字檢索，逐章核對章檔雜湊與批次檔一致後印出命中行。

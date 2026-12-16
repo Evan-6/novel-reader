@@ -238,3 +238,72 @@ fn exit_section_and_mention_warning() {
         "{combined}"
     );
 }
+
+#[test]
+fn simplified_staging_normalized_before_quote_check() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    stage_batch(book, 1, 1, 23);
+    // 子代理混入簡體字與半形格式，引文也是簡體。
+    let slice = book.join("staging/L1_batch_001.md");
+    let messy = std::fs::read_to_string(&slice)
+        .unwrap()
+        .replace("「風起了……」", "「风起了……」")
+        .replace("「燈亮了。😀」", "「灯亮了。😀」")
+        .replace("- **表層劇情骨架**：", "表层剧情骨架:");
+    write(&slice, &messy);
+    // selfcheck 先正規化原地寫回，再做引文逐字比對，不白白失敗。
+    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
+    assert!(out.contains("checked"), "{out}");
+    assert!(out.contains("FIX"), "{out}");
+    let fixed = std::fs::read_to_string(&slice).unwrap();
+    assert!(fixed.contains("風"), "{fixed}");
+    assert!(!fixed.contains("风"), "{fixed}");
+    assert!(fixed.contains("- **表層劇情骨架**："), "{fixed}");
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    let accepted =
+        std::fs::read_to_string(book.join("accepted/L1_slices/L1_batch_001.md")).unwrap();
+    assert!(accepted.contains("風"), "{accepted}");
+    assert!(!accepted.contains("风"), "{accepted}");
+
+    // 彙總報告由程式產生。
+    let out = run_ok(book, &["stages", "report", "1", "1"]);
+    assert!(out.contains("reports/L1_batch_001-001.md"), "{out}");
+    let report = std::fs::read_to_string(book.join("reports/L1_batch_001-001.md")).unwrap();
+    assert!(
+        report.starts_with("# L1 彙總報告 Batch 001-001"),
+        "{report}"
+    );
+}
+
+#[test]
+fn summary_assemble_normalizes_segments() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    let b1 = &manifest["batches"][0];
+    stage_batch(
+        book,
+        1,
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    run_ok(book, &["summary", "plan"]);
+    // 分段檔混入簡體與自帶錯誤標題，組裝時由程式重建。
+    for (segment, words) in [(1, 500), (2, 350)] {
+        write(
+            &book.join(format!("staging/summary_segments/segment_{segment:03}.md")),
+            &format!("## Ch. 999-999\n风{}", "字".repeat(words - 1)),
+        );
+    }
+    let out = run_ok(book, &["summary", "assemble"]);
+    assert!(out.contains("全部合格"), "{out}");
+    let summary = std::fs::read_to_string(book.join("accepted/summary.md")).unwrap();
+    assert!(summary.starts_with("## Ch. 1-10\n風"), "{summary}");
+    assert!(!summary.contains("999"), "{summary}");
+}

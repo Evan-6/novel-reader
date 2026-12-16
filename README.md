@@ -16,7 +16,7 @@
 
 - 章號一律指輸入順序，切章異常會記錄。
 - 原文引證以解碼後 Unicode 字元座標定位，發布前驗證文字、結構與邊界。
-- 使用 OpenCC `s2tw` 產生繁體閱讀本。轉換長度變動時停止，避免座標錯位。
+- 使用 OpenCC `s2tw` 產生繁體閱讀本。轉換長度變動時停止，避免座標錯位。所有產出文件經統一寫入自動正規化，簡體與異體字轉台灣正體，全半形標點與引號統一，子代理只管內容。
 - `progress.json` 是唯一進度依據。批次可重抽、可恢復、不可並行發布。
 - 分析狀態與索引分離：短期狀態滾動更新，永久索引按事件章號追加。
 - 預設只讀指定範圍，避免用後文別名或命運回填前文。
@@ -58,7 +58,7 @@ novel-reader stages finish 1
 novel-reader stages merge
 ```
 
-`--selfcheck` 與 `--fix` 會先自動修正機械錯誤再驗證，包含實體類別與名稱漂移、伏筆狀態未同步、關聯實體章號順序。無法自動修正的錯誤會印出具體修正指示。
+`--selfcheck`、`--fix` 與發布前會先把切片、state 與 delta 跑 s2tw 與格式正規化並原地寫回，再做引文逐字比對，混入簡體字不會白白失敗。修復涵蓋標題與節標題、引文行、退場節、delta 欄位順序與型別、aliases 去重排序、note 截斷、實體類別漂移、伏筆狀態同步與關聯章號順序，逐項印 FIX。無法自動修正的錯誤會印出具體修正指示。
 
 內建調度狀態機讓外部 runner 只需迴圈呼叫，輸出含下一個動作、讀寫檔清單、命令與子代理 brief。verify 失敗時把錯誤訊息以 `--failed` 傳回，下一步會是修復動作。
 
@@ -75,10 +75,11 @@ spotcheck 以固定種子從已驗收批次抽樣，產出 staging/spotcheck_pac
 ```powershell
 novel-reader summary plan
 novel-reader summary plan --chapters-per-segment 20 --words-per-segment 800 --tolerance 0.1
-novel-reader summary check
+novel-reader summary assemble
+novel-reader summary check --fix
 ```
 
-plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要生成只取對應區間的 recap 段落，不全量載入 recap。摘要寫入 accepted/summary.md，每段標題為「## Ch. 起-訖」。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
+plan 產出 staging/summary_plan.json，含每段章號起訖、目標字數、字數上下限與涵蓋批次。摘要生成只取對應區間的 recap 段落，不全量載入 recap。每段寫入 staging/summary_segments/segment_NNN.md，summary assemble 依 plan 組裝為 accepted/summary.md，標題、段間空行與字形由程式保證。check 逐段計算漢字數並與計畫對照，全部在容差內才以 exit code 0 結束。
 
 局部檢索與引文定位：
 
@@ -97,6 +98,7 @@ entity 查詢回傳 canonical 最新紀錄、首次出現章號、全部別名�
 novel-reader recover
 novel-reader stages search 1 100 關鍵字
 novel-reader stages bounded 1 100
+novel-reader stages report 1 10
 novel-reader lookup supplement 1
 ```
 

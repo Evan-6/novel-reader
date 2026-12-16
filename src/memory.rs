@@ -291,7 +291,7 @@ pub fn memory_pack(
             "省略實體 {omitted_entities} 個、伏筆 {omitted_threads} 條。需要時用 novel-reader lookup entity 名稱 查詢，不要整份 grep index。"
         ));
     }
-    schema::write(MEMORY_PACK, &(lines.join("\n") + "\n"))?;
+    schema::write_document(MEMORY_PACK, &(lines.join("\n") + "\n"))?;
     Ok(json!({
         "path": MEMORY_PACK,
         "entities": selected.len(),

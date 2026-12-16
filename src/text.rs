@@ -32,6 +32,92 @@ pub fn clean(s: &str) -> String {
     converter().convert(&normalized)
 }
 
+/// 文件正規化：OpenCC s2tw 加全半形標點與引號統一。
+/// 產出文件一律經此函數，子代理只管內容，字形與標點由程式保證。
+/// 引號內文與程式碼區塊只做 s2tw，不動標點，引文才能與批次原文逐字對齊。
+pub fn normalize(s: &str) -> String {
+    let cleaned = clean(s);
+    let mut out = String::with_capacity(cleaned.len());
+    let mut in_fence = false;
+    for line in cleaned.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+        } else if in_fence {
+            out.push_str(line);
+        } else {
+            out.push_str(&normalize_line(line));
+        }
+    }
+    out
+}
+
+/// 單行標點正規化。半形標點在中文語境轉全形，全形英數字轉半形，
+/// 直引號轉直角引號。引號內文原樣保留，URL 與英文詞內的標點不動。
+fn normalize_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut quote_depth = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '「' | '『' => {
+                quote_depth += 1;
+                out.push(c);
+            }
+            '」' | '』' => {
+                quote_depth = quote_depth.saturating_sub(1);
+                out.push(c);
+            }
+            _ if quote_depth > 0 && c != '"' => out.push(c),
+            // 全形英數字與空格轉半形，章號與 ID 格式統一。
+            '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => {
+                out.push(char::from_u32(c as u32 - 0xFEE0).unwrap_or(c));
+            }
+            '　' => out.push(' '),
+            '–' | '—'
+                if chars
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|p| p.is_ascii_digit())
+                    && chars.get(i + 1).is_some_and(|p| p.is_ascii_digit()) =>
+            {
+                out.push('-')
+            }
+            '"' => out.push(if quote_depth == 0 {
+                quote_depth += 1;
+                '「'
+            } else {
+                quote_depth = quote_depth.saturating_sub(1);
+                '」'
+            }),
+            ',' | '.' | '!' | '?' | ';' | ':' | '(' | ')' => {
+                let prev_cjk = chars[..i].iter().rev().find(|p| !p.is_whitespace());
+                let next_cjk = chars[i + 1..].iter().find(|p| !p.is_whitespace());
+                let cjk_context = prev_cjk.is_some_and(|p| is_cjk(*p) || "」』）".contains(*p))
+                    || next_cjk.is_some_and(|p| is_cjk(*p));
+                // 小數點、Ch. 縮寫與英文標點不轉。
+                let ascii_context = prev_cjk.is_some_and(|p| p.is_ascii_alphanumeric())
+                    && next_cjk.is_some_and(|p| p.is_ascii_alphanumeric());
+                if cjk_context && !ascii_context {
+                    out.push(match c {
+                        ',' => '，',
+                        '.' => '。',
+                        '!' => '！',
+                        '?' => '？',
+                        ';' => '；',
+                        ':' => '：',
+                        '(' => '（',
+                        _ => '）',
+                    });
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// s2tw 轉換並守衛長度不變。座標以 Unicode scalar 計，
 /// 轉換前後 chars().count() 變動即錯誤停止，確保座標 1:1 對齊。
 pub fn clean_checked(s: &str) -> Result<String> {
@@ -149,6 +235,25 @@ mod tests {
     fn s2tw_length_guard() {
         assert_eq!(clean_checked("风起了").unwrap(), "風起了");
         assert_eq!(clean("“灯”"), "「燈」");
+    }
+
+    #[test]
+    fn normalize_simplified_variant_and_punctuation() {
+        // 簡體與異體字轉台灣正體，半形標點在中文語境轉全形。
+        assert_eq!(normalize("风起了,灯亮了!"), "風起了，燈亮了！");
+        assert_eq!(normalize("他说:好;走吧?"), "他說：好；走吧？");
+        // 全形英數字轉半形，Ch. 縮寫與小數點不動。
+        assert_eq!(normalize("Ｃｈ．１２３"), "Ch．123");
+        assert_eq!(normalize("Ch. 5 到了"), "Ch. 5 到了");
+        assert_eq!(normalize("比例 1.5 倍"), "比例 1.5 倍");
+        // 直引號轉直角引號，引文內半形標點原樣保留。
+        assert_eq!(normalize("他说\"走吧,快\"。"), "他說「走吧,快」。");
+        assert_eq!(normalize("「走吧,快」他說,"), "「走吧,快」他說，");
+        // 程式碼區塊不動標點。
+        assert_eq!(normalize("```\na,b\n```\n"), "```\na,b\n```\n");
+        // 冪等：正規化兩次結果相同。
+        let once = normalize("风起了,灯亮了!他说\"走\"。");
+        assert_eq!(normalize(&once), once);
     }
 
     #[test]

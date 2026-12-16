@@ -95,8 +95,101 @@ pub fn write(path: &str, data: &str) -> Result<()> {
     Ok(())
 }
 
+/// 文件種類，決定統一寫入時的正規化方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    /// Markdown 產出：s2tw 加標點正規化，引文內文只轉字形。
+    Markdown,
+    /// JSON 文件：字串值 s2tw，結構與鍵名不動，重新排版。
+    Json,
+    /// JSONL 索引：逐行 JSON 字串值 s2tw，欄位順序照原紀錄。
+    Jsonl,
+    /// 純文字閱讀本：只做 s2tw，與批次原文座標對齊，不動標點。
+    ReadingText,
+    /// 不正規化：進度與交易等程式狀態檔。
+    Raw,
+}
+
+impl DocumentKind {
+    /// 依路徑判斷文件種類。raw/ 原始檔永遠不正規化。
+    pub fn for_path(path: &str) -> Self {
+        if path.starts_with("raw/") || path == "progress.json" || path == ".transaction" {
+            Self::Raw
+        } else if path.ends_with(".md") {
+            Self::Markdown
+        } else if path.ends_with(".jsonl") {
+            Self::Jsonl
+        } else if path.ends_with(".json") {
+            Self::Json
+        } else if path.starts_with("batches/") || path.starts_with("chapters/") {
+            Self::ReadingText
+        } else {
+            Self::Raw
+        }
+    }
+}
+
+/// 依文件種類正規化內容。JSON 解析失敗時退回原文，
+/// 格式錯誤留給後續驗證報錯，不在此掩蓋。
+pub fn normalize_document(kind: DocumentKind, data: &str) -> String {
+    match kind {
+        DocumentKind::Markdown => text::normalize(data),
+        DocumentKind::ReadingText => text::clean(data),
+        DocumentKind::Raw => data.to_string(),
+        DocumentKind::Json => serde_json::from_str::<Value>(data)
+            .map(|mut value| {
+                normalize_value(&mut value);
+                dump(&value)
+            })
+            .unwrap_or_else(|_| data.to_string()),
+        DocumentKind::Jsonl => {
+            data.lines()
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        return line.to_string();
+                    }
+                    serde_json::from_str::<Value>(line)
+                        .map(|mut value| {
+                            normalize_value(&mut value);
+                            serde_json::to_string(&value).unwrap_or_else(|_| line.to_string())
+                        })
+                        .unwrap_or_else(|_| line.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + if data.ends_with('\n') || data.is_empty() {
+                    if data.is_empty() { "" } else { "\n" }
+                } else {
+                    ""
+                }
+        }
+    }
+}
+
+/// JSON 字串值遞迴 s2tw。鍵名是程式契約，不轉換。
+fn normalize_value(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = text::clean(s),
+        Value::Array(items) => items.iter_mut().for_each(normalize_value),
+        Value::Object(map) => map.values_mut().for_each(normalize_value),
+        _ => {}
+    }
+}
+
+/// 統一文件寫入：所有產出文件經此寫入，正規化與原子寫入一次保證。
+/// 回傳實際寫入內容，供呼叫端比對是否被正規化改動。
+pub fn write_document(path: &str, data: &str) -> Result<String> {
+    let normalized = normalize_document(DocumentKind::for_path(path), data);
+    write(path, &normalized)?;
+    Ok(normalized)
+}
+
 /// 交易發布：先寫 .transaction 再逐檔套用。
+/// 發布內容先依路徑正規化，保證 accepted 與 index 產出字形統一。
 pub fn publish(changes: &mut BTreeMap<String, String>, progress: &Progress) -> Result<()> {
+    for (path, content) in changes.iter_mut() {
+        *content = normalize_document(DocumentKind::for_path(path), content);
+    }
     check(
         !Path::new(".transaction").exists(),
         "先執行 novel-reader recover",
@@ -186,7 +279,7 @@ pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteR
         loc.extend(positions.into_iter().map(Some));
         prev = Some(a + segment.chars().count());
     }
-    let key: Vec<char> = text::compact(quote, 0).0.chars().collect();
+    let key: Vec<char> = text::compact(&text::clean(quote), 0).0.chars().collect();
     let find = |from: usize| -> Option<usize> {
         if key.is_empty() || hay.len() < key.len() {
             return None;
@@ -213,7 +306,7 @@ pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteR
         chapter_id: chapter as u64,
         start: a as u64,
         end: b as u64,
-        text: text::char_slice(&raw, a, b),
+        text: text::clean(&text::char_slice(&raw, a, b)),
         id: None,
         batch: None,
         speaker: None,
@@ -232,7 +325,7 @@ pub fn validate_quote(manifest: &Manifest, quote: &QuoteRecord) -> Result<()> {
         record.start as usize <= a
             && a < b
             && b <= record.end as usize
-            && text::char_slice(&raw, a, b) == quote.text,
+            && text::clean(&text::char_slice(&raw, a, b)) == text::clean(&quote.text),
         "引文座標錯誤",
     )
 }

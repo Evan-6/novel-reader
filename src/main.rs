@@ -109,6 +109,11 @@ enum StagesCommand {
         end: usize,
         word: String,
     },
+    /// 產生每 N 批彙總報告，內容取自 recap，格式由程式保證
+    Report {
+        from: usize,
+        to: usize,
+    },
     Bounded {
         start: usize,
         end: usize,
@@ -130,6 +135,18 @@ enum SummaryCommand {
         file: String,
         #[arg(long, default_value = "staging/summary_plan.json")]
         plan: String,
+        /// 先正規化字形與標題格式再檢查
+        #[arg(long)]
+        fix: bool,
+    },
+    /// 組裝分段檔為 accepted/summary.md，標題與字形由程式保證
+    Assemble {
+        #[arg(long, default_value = "staging/summary_plan.json")]
+        plan: String,
+        #[arg(long, default_value = "staging/summary_segments")]
+        segments: String,
+        #[arg(long, default_value = "accepted/summary.md")]
+        file: String,
     },
 }
 
@@ -216,6 +233,9 @@ fn run(cli: Cli) -> Result<i32> {
                 StagesCommand::Search { start, end, word } => {
                     return stages::search(start, end, &word).map(|_| 0);
                 }
+                StagesCommand::Report { from, to } => {
+                    return stages::report(from, to).map(|_| 0);
+                }
                 StagesCommand::Bounded { start, end } => {
                     let data = stages::bounded(start, end)?;
                     print!("{}", schema::dump(&data));
@@ -235,8 +255,18 @@ fn run(cli: Cli) -> Result<i32> {
             } => {
                 summary::plan(chapters_per_segment, words_per_segment, tolerance)?;
             }
-            SummaryCommand::Check { file, plan } => {
+            SummaryCommand::Check { file, plan, fix } => {
+                if fix {
+                    summary::fix_summary(&file, &plan)?;
+                }
                 return summary::check_summary(&file, &plan);
+            }
+            SummaryCommand::Assemble {
+                plan,
+                segments,
+                file,
+            } => {
+                return summary::assemble(&plan, &segments, &file);
             }
         },
         Command::Lookup { command } => match command {

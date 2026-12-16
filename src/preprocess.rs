@@ -11,9 +11,14 @@ use std::sync::OnceLock;
 
 use crate::schema::{
     BatchRecord, BatchStatus, ChapterRecord, Manifest, Progress, body_from, check, current, digest,
-    dump, dump_typed, load_manifest, load_typed, original, read, write,
+    dump, dump_typed, load_manifest, load_typed, original, read, write_document,
 };
 use crate::text::{char_slice, clean, encoding_name};
+
+/// 匯入寫入統一走程式正規化，閱讀本只做 s2tw 不動標點與座標。
+fn write(path: &str, data: &str) -> Result<()> {
+    write_document(path, data).map(|_| ())
+}
 
 /// 章標正則。regex crate 不支援 lookahead，此處本來就不需要。
 /// Python 版 \s 含 \x1c 至 \x1f，Rust 版 \s 不含，故顯式補上。
