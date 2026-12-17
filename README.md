@@ -36,7 +36,7 @@ L1 全部驗收後產摘要，預設每 20000 漢字原文一段 500 字：
 
 ```bash
 novel-reader summary plan
-# 依 prompts/summary.md 逐段寫入 staging/summary_segments/
+# 依 prompts/summary.md 專用摘要 skill 逐段寫入 staging/summary_segments/
 novel-reader summary assemble
 novel-reader summary check --fix
 ```

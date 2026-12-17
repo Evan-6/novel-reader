@@ -32,9 +32,116 @@ pub fn clean(s: &str) -> String {
             other => other,
         })
         .collect();
-    converter()
-        .convert(&normalized)
-        .replace("離開舞臺", "離開舞台")
+    fix_conversion(
+        &converter()
+            .convert(&normalized)
+            .replace("離開舞臺", "離開舞台"),
+    )
+}
+
+/// s2tw 詞組字典的一對多誤判修正。輸入已是繁體時，某些詞組會被
+/// 再次轉錯，例如不是只會轉成不是隻會、唯一出路轉成唯一齣路、
+/// 不准說轉成不準說。修正表只收通用功能詞組，不收任何作品人名，
+/// 保證 clean 冪等，繁體輸入不被轉壞。
+const CONVERSION_FIXES: &[(&str, &str)] = &[
+    ("不是隻會", "不是只會"),
+    ("不是隻有", "不是只有"),
+    ("不是隻是", "不是只是"),
+    ("不是隻要", "不是只要"),
+    ("不是隻能", "不是只能"),
+    ("唯一齣路", "唯一出路"),
+    ("齣路", "出路"),
+    ("齣口", "出口"),
+    ("齣現", "出現"),
+    ("齣發", "出發"),
+    ("齣去", "出去"),
+    ("齣來", "出來"),
+    ("齣手", "出手"),
+    ("齣事", "出事"),
+    ("齣生", "出生"),
+    ("齣名", "出名"),
+    ("齣席", "出席"),
+    ("齣版", "出版"),
+    ("齣租", "出租"),
+    ("齣售", "出售"),
+    ("齣門", "出門"),
+    ("齣國", "出國"),
+    ("齣入", "出入"),
+    ("齣走", "出走"),
+    ("齣逃", "出逃"),
+    ("齣擊", "出擊"),
+    ("齣戰", "出戰"),
+    ("齣面", "出面"),
+    ("齣頭", "出頭"),
+    ("齣聲", "出聲"),
+    ("齣氣", "出氣"),
+    ("齣汗", "出汗"),
+    ("齣血", "出血"),
+    ("齣錯", "出錯"),
+    ("齣嫁", "出嫁"),
+    ("齣軌", "出軌"),
+    ("齣局", "出局"),
+    ("齣線", "出線"),
+    ("齣爐", "出爐"),
+    ("齣鞘", "出鞘"),
+    ("齣竅", "出竅"),
+    ("準許", "准許"),
+    ("鄰裡", "鄰里"),
+    ("萬裡長城", "萬里長城"),
+];
+
+fn fix_conversion(s: &str) -> String {
+    let mut out = s.to_string();
+    for (wrong, right) in CONVERSION_FIXES {
+        if out.contains(wrong) {
+            out = out.replace(wrong, right);
+        }
+    }
+    // 不準後接動詞是禁止義，應為不准。不準確、不準時、不準則等
+    // 準字本義詞組保留，句末或標點前的他射得不準也保留。
+    let chars: Vec<char> = out.chars().collect();
+    let mut fixed = String::with_capacity(out.len());
+    for (i, &c) in chars.iter().enumerate() {
+        // 里長是行政職稱，s2tw 會轉成裡長。只在村鄉鎮之後或
+        // 非漢字之後修正，心裡長大這類正常用法不動。
+        if c == '裡'
+            && chars.get(i + 1) == Some(&'長')
+            && (i == 0 || !"心這那哪屋房門手眼".contains(chars[i - 1]))
+            && (i == 0 || !is_cjk(chars[i - 1]) || "村鄉鎮".contains(chars[i - 1]))
+        {
+            fixed.push('里');
+        } else if c == '準'
+            && i > 0
+            && chars[i - 1] == '不'
+            && chars
+                .get(i + 1)
+                .is_some_and(|next| is_cjk(*next) && !"確時則繩備".contains(*next))
+        {
+            fixed.push('准');
+        } else {
+            fixed.push(c);
+        }
+    }
+    fixed
+}
+
+/// 偵測文本中殘留的轉換誤判詞組，回傳命中的錯誤寫法。
+/// 供 summary check 報錯，assemble 與 fix 會經 clean 自動修正。
+pub fn conversion_residues(s: &str) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = CONVERSION_FIXES
+        .iter()
+        .map(|(wrong, _)| *wrong)
+        .filter(|wrong| s.contains(wrong))
+        .collect();
+    // 不準加動詞的殘留以固定代表詞回報，避免逐字列舉。
+    let chars: Vec<char> = s.chars().collect();
+    let bad_zhun = chars
+        .windows(3)
+        .any(|w| w[0] == '不' && w[1] == '準' && is_cjk(w[2]) && !"確時則繩備".contains(w[2]));
+    if bad_zhun {
+        found.push("不準（禁止義應為不准）");
+    }
+    found
 }
 
 /// 文件正規化：OpenCC s2tw 加全半形標點與引號統一。
@@ -256,6 +363,39 @@ mod tests {
         assert_eq!(normalize(&normalize("他離開舞臺了")), "他離開舞台了");
         // 非契約短語的舞臺不動，避免改動一般內文與引文。
         assert_eq!(clean("舞臺上燈亮了"), "舞臺上燈亮了");
+    }
+
+    #[test]
+    fn clean_fixes_one_to_many_overconversion() {
+        // 繁體輸入不被 s2tw 詞組字典轉壞，clean 冪等。
+        for s in [
+            "不是只會待在別人身後",
+            "試煉是唯一出路",
+            "警告他不准說出口",
+            "誰都不准死",
+            "准許他離開",
+            "鄰里之間",
+            "村里長來了",
+            "萬里長城",
+        ] {
+            assert_eq!(clean(s), s, "{s}");
+            assert_eq!(clean(&clean(s)), s, "{s}");
+        }
+        // 簡體輸入轉出正確繁體，不帶誤判殘留。
+        assert_eq!(clean("不是只会待在别人身后"), "不是只會待在別人身後");
+        assert_eq!(clean("唯一出路"), "唯一出路");
+        assert_eq!(clean("不准说出口"), "不准說出口");
+        // 正常用法不誤改。
+        assert_eq!(clean("一隻貓"), "一隻貓");
+        assert_eq!(clean("一齣戲"), "一齣戲");
+        assert_eq!(clean("不準確"), "不準確");
+        assert_eq!(clean("他射得不準。"), "他射得不準。");
+        assert_eq!(clean("心裡長大"), "心裡長大");
+        // 殘留偵測抓得到錯誤寫法，正確文本無殘留。
+        assert!(conversion_residues("不是隻會").contains(&"不是隻會"));
+        assert!(conversion_residues("唯一齣路").contains(&"唯一齣路"));
+        assert!(!conversion_residues("他不準說").is_empty());
+        assert!(conversion_residues("不是只會，唯一出路，不准說").is_empty());
     }
 
     #[test]

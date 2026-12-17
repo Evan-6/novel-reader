@@ -3,11 +3,11 @@
 
 use anyhow::Result;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::schema::{self, BatchStatus, SummaryPlan, SummarySegment};
+use crate::schema::{self, BatchStatus, EntityRecord, SummaryPlan, SummarySegment};
 use crate::text;
 
 pub const PLAN: &str = "staging/summary_plan.json";
@@ -173,54 +173,437 @@ pub fn plan(
     Ok(data)
 }
 
+/// 摘要段落解析結果，章號起訖與正文。
+struct ParsedSegment {
+    start: u64,
+    end: u64,
+    body: String,
+}
+
+fn parse_segments(content: &str) -> Vec<ParsedSegment> {
+    let heads: Vec<_> = heading().captures_iter(content).collect();
+    heads
+        .iter()
+        .enumerate()
+        .map(|(index, captures)| {
+            let whole = captures.get(0).expect("標題比對必有整體範圍");
+            let body_end = heads
+                .get(index + 1)
+                .and_then(|next| next.get(0))
+                .map_or(content.len(), |next| next.start());
+            ParsedSegment {
+                start: captures[1].parse().unwrap_or_default(),
+                end: captures[2].parse().unwrap_or_default(),
+                body: content[whole.end()..body_end].trim().to_string(),
+            }
+        })
+        .collect()
+}
+
+/// 去重比對單位，子句去除標點後至少 12 字。
+/// 門檻經實例校準，短子句與人名重複不誤殺，長子句高度重疊才報。
+fn clauses(body: &str) -> Vec<String> {
+    body.split(['。', '！', '？', '；', '，', '、', '：', '\n'])
+        .map(|part| {
+            part.chars()
+                .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
+                .collect::<String>()
+        })
+        .filter(|part| {
+            // 低熵填充字串不算敘述子句，避免誤報。
+            let chars: Vec<char> = part.chars().collect();
+            let distinct: HashSet<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+            part.chars().count() >= 12 && distinct.len() >= 6
+        })
+        .collect()
+}
+
+fn bigram_dice(a: &str, b: &str) -> f64 {
+    let grams = |s: &str| -> HashSet<(char, char)> {
+        let chars: Vec<char> = s.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let (ga, gb) = (grams(a), grams(b));
+    if ga.is_empty() || gb.is_empty() {
+        return 0.0;
+    }
+    2.0 * ga.intersection(&gb).count() as f64 / (ga.len() + gb.len()) as f64
+}
+
+/// 一組重複子句，相似度與兩處位置說明。
+struct Duplicate {
+    score: f64,
+    where_: String,
+    first: String,
+    second: String,
+}
+
+/// 段內與相鄰跨段重複偵測。相似度 0.55 以上警告，0.75 以上錯誤。
+/// 正常回扣敘述子句短或措辭不同，不會命中長子句高重疊門檻。
+fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+    let mut found = Vec::new();
+    let units: Vec<Vec<String>> = segments.iter().map(|s| clauses(&s.body)).collect();
+    for (index, segment) in segments.iter().enumerate() {
+        for (i, a) in units[index].iter().enumerate() {
+            for b in units[index].iter().skip(i + 1) {
+                let score = bigram_dice(a, b);
+                if score >= 0.55 {
+                    found.push(Duplicate {
+                        score,
+                        where_: format!(
+                            "段 {} Ch. {}-{} 段內",
+                            index + 1,
+                            segment.start,
+                            segment.end
+                        ),
+                        first: a.clone(),
+                        second: b.clone(),
+                    });
+                }
+            }
+        }
+        if index + 1 < segments.len() {
+            let next = &segments[index + 1];
+            for a in &units[index] {
+                for b in &units[index + 1] {
+                    let score = bigram_dice(a, b);
+                    if score >= 0.55 {
+                        found.push(Duplicate {
+                            score,
+                            where_: format!(
+                                "段 {} Ch. {}-{} 與段 {} Ch. {}-{} 跨段",
+                                index + 1,
+                                segment.start,
+                                segment.end,
+                                index + 2,
+                                next.start,
+                                next.end
+                            ),
+                            first: a.clone(),
+                            second: b.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + usize::from(ca != cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// 兩種寫法是否為同一譯名的字形變體。只認長度接近且編輯距離小的
+/// 寫法，描述性別名與全名簡稱不算變體，不會被統一掉。
+fn name_variant(a: &str, b: &str) -> bool {
+    let (la, lb) = (a.chars().count(), b.chars().count());
+    la >= 3
+        && lb >= 3
+        && la.abs_diff(lb) <= 1
+        && !a.contains('·')
+        && !b.contains('·')
+        && a.chars().next() == b.chars().next()
+        && edit_distance(a, b) <= 2
+}
+
+/// 實體譯名變體組，同一實體多種相近寫法與選定寫法。
+struct NameGroup {
+    id: String,
+    chosen: String,
+    variants: Vec<String>,
+}
+
+/// 從 index 最新紀錄收集實體名稱與別名，依字形相近分組。
+/// 選定寫法以 L1 切片出現次數最高者為準，切片是摘要素材，
+/// 寫法以素材多數為準，不硬編碼任何人名。
+fn name_groups() -> Vec<NameGroup> {
+    let Ok(content) = schema::read("index/entities.jsonl") else {
+        return Vec::new();
+    };
+    let mut latest: BTreeMap<String, EntityRecord> = BTreeMap::new();
+    for line in content.lines().filter(|line| !line.trim().is_empty()) {
+        if let Ok(record) = serde_json::from_str::<EntityRecord>(line) {
+            latest.insert(record.id.clone(), record);
+        }
+    }
+    // 切片全文供選定寫法計數，讀不到時退回別名順序。
+    let mut slices = String::new();
+    if let Ok(entries) = std::fs::read_dir("accepted/L1_slices") {
+        let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                slices.push_str(&text);
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    for record in latest.values() {
+        let mut forms: Vec<String> = Vec::new();
+        // 全名間隔號前段也是常見簡稱寫法，一併納入變體對照。
+        let short_name = record
+            .name
+            .split('·')
+            .next()
+            .unwrap_or(&record.name)
+            .to_string();
+        let candidates: Vec<&String> = std::iter::once(&record.name)
+            .chain(std::iter::once(&short_name))
+            .chain(record.aliases.iter())
+            .collect();
+        for form in candidates {
+            let form = form.trim();
+            if form.chars().count() >= 3 && !forms.iter().any(|f| f == form) {
+                forms.push(form.to_string());
+            }
+        }
+        // 相近寫法以 union 方式分組，鏈式相近也歸同一組。
+        let mut assigned = vec![false; forms.len()];
+        for i in 0..forms.len() {
+            if assigned[i] {
+                continue;
+            }
+            let mut group = vec![forms[i].clone()];
+            assigned[i] = true;
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for j in 0..forms.len() {
+                    if !assigned[j] && group.iter().any(|g| name_variant(g, &forms[j])) {
+                        assigned[j] = true;
+                        group.push(forms[j].clone());
+                        grew = true;
+                    }
+                }
+            }
+            if group.len() > 1 {
+                let chosen = group
+                    .iter()
+                    .max_by(|a, b| {
+                        slices
+                            .matches(a.as_str())
+                            .count()
+                            .cmp(&slices.matches(b.as_str()).count())
+                            .then(b.chars().count().cmp(&a.chars().count()))
+                    })
+                    .expect("變體組非空")
+                    .clone();
+                groups.push(NameGroup {
+                    id: record.id.clone(),
+                    chosen,
+                    variants: group,
+                });
+            }
+        }
+    }
+    groups
+}
+
+/// 譯名變體命中，實體 ID、選定寫法與各寫法次數。
+type NameHit = (String, String, Vec<(String, usize)>);
+
+/// 摘要中實際出現多種寫法的變體組與各寫法次數。
+fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
+    groups
+        .iter()
+        .filter_map(|group| {
+            let hits: Vec<(String, usize)> = group
+                .variants
+                .iter()
+                .map(|form| (form.clone(), content.matches(form.as_str()).count()))
+                .filter(|(_, count)| *count > 0)
+                .collect();
+            (hits.len() > 1).then(|| (group.id.clone(), group.chosen.clone(), hits))
+        })
+        .collect()
+}
+
+/// 把譯名變體統一為選定寫法。全名含間隔號時不動，
+/// 變體後接間隔號代表全名的一部分，也不替換。
+fn unify_names(content: &str, groups: &[NameGroup]) -> (String, Vec<String>) {
+    let mut replacements: Vec<(&str, &str)> = Vec::new();
+    for group in groups {
+        for form in &group.variants {
+            if form != &group.chosen {
+                replacements.push((form.as_str(), group.chosen.as_str()));
+            }
+        }
+    }
+    replacements.sort_by_key(|(form, _)| std::cmp::Reverse(form.chars().count()));
+    let mut notes = Vec::new();
+    let mut out = content.to_string();
+    for (form, chosen) in replacements {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        let mut count = 0usize;
+        while let Some(pos) = rest.find(form) {
+            let after = &rest[pos + form.len()..];
+            rebuilt.push_str(&rest[..pos]);
+            if after.starts_with('·') {
+                rebuilt.push_str(form);
+            } else {
+                rebuilt.push_str(chosen);
+                count += 1;
+            }
+            rest = after;
+        }
+        rebuilt.push_str(rest);
+        if count > 0 {
+            notes.push(format!("譯名 {form} 統一為 {chosen}，共 {count} 處"));
+            out = rebuilt;
+        }
+    }
+    (out, notes)
+}
+
+/// 長段落依句界分行，避免文字牆。每段超過 260 漢字且至少四句時，
+/// 在最接近一半的句界切成兩段，遞迴處理更長段落。字數不變。
+fn split_long_paragraphs(body: &str) -> String {
+    body.split("\n\n")
+        .flat_map(|paragraph| split_paragraph(paragraph.trim()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn split_paragraph(paragraph: &str) -> Vec<String> {
+    if text::hanzi_count(paragraph) <= 260 || paragraph.starts_with('#') {
+        return vec![paragraph.to_string()];
+    }
+    // 句界位置，句號等標點之後。
+    let chars: Vec<char> = paragraph.chars().collect();
+    let bounds: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| "。！？".contains(**c))
+        .map(|(i, _)| i + 1)
+        .filter(|&i| i < chars.len())
+        .collect();
+    if bounds.len() < 3 {
+        return vec![paragraph.to_string()];
+    }
+    let total = text::hanzi_count(paragraph);
+    let mut hanzi_so_far = 0usize;
+    let mut best = bounds[0];
+    let mut best_diff = usize::MAX;
+    let mut bound_iter = bounds.iter().peekable();
+    for (i, c) in chars.iter().enumerate() {
+        if text::hanzi_count(&c.to_string()) > 0 {
+            hanzi_so_far += 1;
+        }
+        if bound_iter.peek() == Some(&&(i + 1)) {
+            bound_iter.next();
+            let diff = (total / 2).abs_diff(hanzi_so_far);
+            if diff < best_diff {
+                best_diff = diff;
+                best = i + 1;
+            }
+        }
+    }
+    let first: String = chars[..best].iter().collect();
+    let second: String = chars[best..].iter().collect();
+    let mut parts = split_paragraph(first.trim());
+    parts.extend(split_paragraph(second.trim()));
+    parts
+}
+
 pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?;
-    let heads: Vec<_> = heading().captures_iter(&content).collect();
-    let mut found: Vec<(u64, u64, usize)> = Vec::new();
-    for (index, captures) in heads.iter().enumerate() {
-        let whole = captures.get(0).expect("標題比對必有整體範圍");
-        let body_end = heads
-            .get(index + 1)
-            .and_then(|next| next.get(0))
-            .map_or(content.len(), |next| next.start());
-        let body = &content[whole.end()..body_end];
-        found.push((
-            captures[1].parse().unwrap_or_default(),
-            captures[2].parse().unwrap_or_default(),
-            text::hanzi_count(body),
-        ));
-    }
+    let parsed = parse_segments(&content);
     let segments = &data.segments;
-    let mut ok = found.len() == segments.len();
+    let mut ok = parsed.len() == segments.len();
     if !ok {
         println!(
             "段數不符：摘要 {} 段，plan {} 段",
-            found.len(),
+            parsed.len(),
             segments.len()
         );
     }
-    for (segment, got) in segments.iter().zip(found.iter()) {
-        let (start, end, words) = *got;
+    for (segment, got) in segments.iter().zip(parsed.iter()) {
+        let words = text::hanzi_count(&got.body);
         let min_words = segment.min_words;
         let max_words = segment.max_words;
-        let good = start == segment.start
-            && end == segment.end
+        let good = got.start == segment.start
+            && got.end == segment.end
             && (min_words..=max_words).contains(&(words as i64));
         ok = ok && good;
         println!(
-            "段 {} Ch. {start}-{end}：{words} 字（目標 {}，範圍 {min_words}-{max_words}）{}",
+            "段 {} Ch. {}-{}：{words} 字（目標 {}，範圍 {min_words}-{max_words}）{}",
             segment.segment,
+            got.start,
+            got.end,
             segment.target_words,
             if good { "" } else { " 不合格" }
         );
+    }
+    // 品質檢查，段內與跨段重複、譯名變體、轉換殘留。
+    // 重複相似度 0.75 以上與譯名變體、轉換殘留為不合格，
+    // 0.55 到 0.75 為警告，提示人工確認是否為正常回扣。
+    let duplicates = find_duplicates(&parsed);
+    let (mut dup_errors, mut dup_warnings) = (0usize, 0usize);
+    for dup in &duplicates {
+        if dup.score >= 0.75 {
+            dup_errors += 1;
+            println!(
+                "重複不合格 {} 相似度 {:.2}「{}」與「{}」",
+                dup.where_, dup.score, dup.first, dup.second
+            );
+        } else {
+            dup_warnings += 1;
+            println!(
+                "重複警告 {} 相似度 {:.2}「{}」與「{}」",
+                dup.where_, dup.score, dup.first, dup.second
+            );
+        }
+    }
+    if dup_errors > 0 {
+        ok = false;
+    }
+    let groups = name_groups();
+    let hits = name_variant_hits(&content, &groups);
+    for (id, chosen, forms) in &hits {
+        ok = false;
+        let listed: Vec<String> = forms
+            .iter()
+            .map(|(form, count)| format!("{form} {count} 次"))
+            .collect();
+        println!(
+            "譯名不統一 {id} {}，應統一為 {chosen}，跑 summary assemble 或 check --fix 自動統一",
+            listed.join("、")
+        );
+    }
+    let residues = text::conversion_residues(&content);
+    if !residues.is_empty() {
+        ok = false;
+        println!(
+            "轉換殘留 {}，跑 summary assemble 或 check --fix 自動修正",
+            residues.join("、")
+        );
+    }
+    if dup_warnings > 0 || dup_errors > 0 {
+        println!("重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組");
     }
     println!(
         "{}",
         if ok {
             "全部合格"
         } else {
-            "有不合格段落，依上列範圍壓縮或補細節"
+            "有不合格項目，依上列指示刪重複、統一譯名或修正字形"
         }
     );
     Ok(if ok { 0 } else { 1 })
@@ -240,10 +623,15 @@ pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
             "## Ch. {}-{}\n{}",
             segment.start,
             segment.end,
-            body.trim()
+            split_long_paragraphs(body.trim())
         ));
     }
     let assembled = parts.join("\n\n") + "\n";
+    // 譯名統一在寫入前做，字形正規化由 write_document 保證。
+    let (assembled, notes) = unify_names(&assembled, &name_groups());
+    for note in &notes {
+        println!("FIX {note}");
+    }
     schema::write_document(out, &assembled)?;
     println!(
         "已組裝 {} 段摘要至 {out}，字形與標題格式由程式保證",
@@ -285,14 +673,16 @@ pub fn fix_summary(file: &str, plan_path: &str) -> Result<Vec<String>> {
                 "## Ch. {}-{}\n{}",
                 segment.start,
                 segment.end,
-                normalized[whole.end()..body_end].trim()
+                split_long_paragraphs(normalized[whole.end()..body_end].trim())
             ));
         }
-        fixes.push("摘要標題已依 plan 重建，段間空一行".to_string());
+        fixes.push("摘要標題已依 plan 重建，段間空一行，長段落已分行".to_string());
         parts.join("\n\n") + "\n"
     } else {
         normalized
     };
+    let (rebuilt, notes) = unify_names(&rebuilt, &name_groups());
+    fixes.extend(notes);
     if rebuilt != content {
         schema::write_document(file, &rebuilt)?;
     }
@@ -396,6 +786,62 @@ mod tests {
         assert_eq!(text::hanzi_count("\u{20000}\u{2fa1f}"), 2);
         // 區段外的相鄰字元與 ASCII 不計入。
         assert_eq!(text::hanzi_count("\u{33ff}\u{4dc0}\u{a000}abc123，。"), 0);
+    }
+
+    #[test]
+    fn duplicates_detected_within_and_across_segments() {
+        let segments = parse_segments(
+            "## Ch. 1-1\n雷姆靠嗅覺追蹤魔女臭味尋路，鐵球從處刑工具轉為護送武器。兩人救出孩童。雷姆以嗅覺尋回昴，鐵球也從處刑工具轉為護送武器。\n\n## Ch. 2-2\n鐵球也從處刑工具轉為護送武器，眾人回到宅邸休息養傷。\n",
+        );
+        let found = find_duplicates(&segments);
+        assert!(
+            found
+                .iter()
+                .any(|d| d.score >= 0.75 && d.where_.contains("段內"))
+        );
+        assert!(found.iter().any(|d| d.where_.contains("跨段")));
+        // 正常回扣措辭不同且子句短，不誤殺。
+        let clean = parse_segments(
+            "## Ch. 1-1\n昴在王都醒來，遇見銀髮少女，陪她追查徽章下落。\n\n## Ch. 2-2\n昴再次醒來，這回提前布局，拖住刺客等援軍趕到。\n",
+        );
+        assert!(find_duplicates(&clean).is_empty());
+    }
+
+    #[test]
+    fn name_variants_unified_not_descriptive_aliases() {
+        assert!(name_variant("菲莉絲", "菲利絲"));
+        assert!(name_variant("菲利絲", "菲利克斯"));
+        assert!(!name_variant("銀髮少女", "愛蜜莉雅"));
+        assert!(!name_variant("艾爾莎", "艾爾莎·葛蘭西爾特"));
+        let groups = vec![NameGroup {
+            id: "E017".to_string(),
+            chosen: "菲莉絲".to_string(),
+            variants: vec![
+                "菲利克斯".to_string(),
+                "菲利絲".to_string(),
+                "菲莉絲".to_string(),
+            ],
+        }];
+        let (out, notes) = unify_names("菲利絲治療昴，菲利克斯·阿蓋爾在旁，菲莉絲點頭。", &groups);
+        assert_eq!(out, "菲莉絲治療昴，菲利克斯·阿蓋爾在旁，菲莉絲點頭。");
+        assert_eq!(notes.len(), 1);
+        let hits = name_variant_hits("菲利絲與菲莉絲", &groups);
+        assert_eq!(hits.len(), 1);
+        assert!(name_variant_hits("菲莉絲與菲莉絲", &groups).is_empty());
+    }
+
+    #[test]
+    fn long_paragraph_split_at_sentence_boundary() {
+        let sentence = "昴拖著傷體走進森林尋找失蹤的同伴，沿途留下記號。";
+        let body = sentence.repeat(12);
+        let split = split_long_paragraphs(&body);
+        assert!(split.contains("\n\n"));
+        assert_eq!(text::hanzi_count(&split), text::hanzi_count(&body));
+        for part in split.split("\n\n") {
+            assert!(text::hanzi_count(part) <= 300);
+        }
+        // 短段落不動。
+        assert_eq!(split_long_paragraphs("短段落。"), "短段落。");
     }
 
     #[test]
