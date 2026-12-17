@@ -482,6 +482,15 @@ fn name_groups() -> Vec<NameGroup> {
             {
                 proper_forms.push(form.to_string());
             }
+            // 實體前綴子串對齊，全名三字以上且前二字含裡時，前二字
+            // 是常見簡稱子串，即使 index 未登記簡稱別名也生成變體，
+            // 簡稱與全名同段出現時統一里形，不硬編碼人名。
+            if len >= 3 && !form.contains('·') {
+                let prefix: String = form.chars().take(2).collect();
+                if prefix.contains('裡') && !proper_forms.iter().any(|f| f == &prefix) {
+                    proper_forms.push(prefix);
+                }
+            }
         }
         // 全名間隔號遺失時生成無間隔號變體，選定寫法固定為 index
         // canonical 全名。只處理 index 已登記的全名，不猜測專名切分，
@@ -602,7 +611,7 @@ type NameHit = (String, String, Vec<(String, usize)>);
 /// 某寫法在文本中可統一替換的出現次數。後接間隔號是全名
 /// 一部分不計。二字簡稱只在之字結構或句讀前計，避免理由裡、
 /// 由裡面這類一般詞彙被誤認成專名簡稱。
-fn count_form(content: &str, form: &str) -> usize {
+fn count_form(content: &str, form: &str, relaxed: bool, longs: &[String]) -> usize {
     let mut count = 0usize;
     let mut rest = content;
     let mut prev: Option<char> = None;
@@ -610,7 +619,11 @@ fn count_form(content: &str, form: &str) -> usize {
         let before = &rest[..pos];
         let after = &rest[pos + form.len()..];
         let prev_char = before.chars().last().or(prev);
-        if replaceable(prev_char, after, form) {
+        // 簡稱是全名前綴時，全名內部的子串不另計簡稱出現。
+        let inside_long = longs
+            .iter()
+            .any(|long| rest[pos..].starts_with(long.as_str()));
+        if !inside_long && replaceable(prev_char, after, form, relaxed) {
             count += 1;
         }
         prev = form.chars().last();
@@ -619,31 +632,85 @@ fn count_form(content: &str, form: &str) -> usize {
     count
 }
 
-fn replaceable(prev: Option<char>, after: &str, form: &str) -> bool {
+/// 二字簡稱可替換判定。預設只在之字結構或句讀前替換，避免理由裡、
+/// 由裡面這類一般詞彙被誤認。relaxed 為簡稱與全名同段出現的前綴
+/// 對齊模式，放寬後接字元，但方位詞與理由裡仍不動，例如全名同段
+/// 已出現時化名簡稱後接動詞也要統一里形。
+fn replaceable(prev: Option<char>, after: &str, form: &str, relaxed: bool) -> bool {
     if after.starts_with('·') {
         return false;
     }
     if form.chars().count() == 2 {
         let next = after.chars().next();
+        if prev == Some('理') {
+            return false;
+        }
         let boundary =
             next.is_none() || next.is_some_and(|c| "之的，。、；：！？」』）\n ".contains(c));
-        // 理由裡的由裡是一般詞彙的一部分，不是專名簡稱。
-        return boundary && prev != Some('理');
+        if boundary {
+            return true;
+        }
+        return relaxed && !next.is_some_and(|c| "面邊頭內外側底上下".contains(c));
     }
     true
+}
+
+/// 依摘要標題切段落區塊，標題留在區塊開頭。無標題時整份一塊。
+/// 前綴對齊與洩漏檢查都以段為單位，不跨段借全名或素材。
+fn segment_chunks(content: &str) -> Vec<String> {
+    let heads: Vec<usize> = heading().find_iter(content).map(|m| m.start()).collect();
+    if heads.is_empty() {
+        return vec![content.to_string()];
+    }
+    let mut chunks = Vec::new();
+    if heads[0] > 0 {
+        chunks.push(content[..heads[0]].to_string());
+    }
+    for (index, start) in heads.iter().enumerate() {
+        let end = heads.get(index + 1).copied().unwrap_or(content.len());
+        chunks.push(content[*start..end].to_string());
+    }
+    chunks
+}
+
+/// 同實體中以本組選定寫法為前綴的較長寫法，含其全部變體。
+/// 簡稱組靠它判斷全名是否同段出現。
+fn long_forms(group: &NameGroup, groups: &[NameGroup]) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|other| {
+            other.id == group.id
+                && other.chosen.chars().count() > group.chosen.chars().count()
+                && other.chosen.starts_with(&group.chosen)
+        })
+        .flat_map(|other| {
+            std::iter::once(other.chosen.clone()).chain(other.variants.iter().cloned())
+        })
+        .collect()
 }
 
 /// 摘要中出現非選定寫法的變體組與各寫法次數。
 /// 只出現錯誤寫法、選定寫法未出現也算不統一，check 必須擋下，
 /// 否則專名裡形與術語異體在選定寫法缺席時會漏檢。
 fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
+    let chunks = segment_chunks(content);
     groups
         .iter()
         .filter_map(|group| {
+            let longs = long_forms(group, groups);
             let hits: Vec<(String, usize)> = group
                 .variants
                 .iter()
-                .map(|form| (form.clone(), count_form(content, form)))
+                .map(|form| {
+                    let count = chunks
+                        .iter()
+                        .map(|chunk| {
+                            let relaxed = longs.iter().any(|long| chunk.contains(long.as_str()));
+                            count_form(chunk, form, relaxed, &longs)
+                        })
+                        .sum();
+                    (form.clone(), count)
+                })
                 .filter(|(_, count)| *count > 0)
                 .collect();
             let has_wrong = hits.iter().any(|(form, _)| form != &group.chosen);
@@ -655,44 +722,60 @@ fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
 /// 把譯名變體統一為選定寫法。全名含間隔號時不動，
 /// 變體後接間隔號代表全名的一部分，也不替換。
 fn unify_names(content: &str, groups: &[NameGroup]) -> (String, Vec<String>) {
-    let mut replacements: Vec<(&str, &str)> = Vec::new();
-    for group in groups {
+    // 替換表帶組別索引，前綴對齊要查同實體全名是否同段出現。
+    let mut replacements: Vec<(usize, &str, &str)> = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
         for form in &group.variants {
             if form != &group.chosen {
-                replacements.push((form.as_str(), group.chosen.as_str()));
+                replacements.push((index, form.as_str(), group.chosen.as_str()));
             }
         }
     }
-    replacements.sort_by_key(|(form, _)| std::cmp::Reverse(form.chars().count()));
-    let mut notes = Vec::new();
-    let mut out = content.to_string();
-    for (form, chosen) in replacements {
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        let mut count = 0usize;
-        let mut prev: Option<char> = None;
-        while let Some(pos) = rest.find(form) {
-            let before = &rest[..pos];
-            let after = &rest[pos + form.len()..];
-            let prev_char = before.chars().last().or(prev);
-            rebuilt.push_str(before);
-            if replaceable(prev_char, after, form) {
-                rebuilt.push_str(chosen);
-                count += 1;
-                prev = chosen.chars().last();
-            } else {
-                rebuilt.push_str(form);
-                prev = form.chars().last();
+    replacements.sort_by_key(|(_, form, _)| std::cmp::Reverse(form.chars().count()));
+    let mut totals: Vec<usize> = vec![0; replacements.len()];
+    let mut out_chunks: Vec<String> = Vec::new();
+    for chunk in segment_chunks(content) {
+        let mut out = chunk;
+        for (slot, (index, form, chosen)) in replacements.iter().enumerate() {
+            let longs = long_forms(&groups[*index], groups);
+            let relaxed = longs.iter().any(|long| out.contains(long.as_str()));
+            let mut rebuilt = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            let mut count = 0usize;
+            let mut prev: Option<char> = None;
+            while let Some(pos) = rest.find(form) {
+                let before = &rest[..pos];
+                let after = &rest[pos + form.len()..];
+                let prev_char = before.chars().last().or(prev);
+                rebuilt.push_str(before);
+                let inside_long = longs
+                    .iter()
+                    .any(|long| rest[pos..].starts_with(long.as_str()));
+                if !inside_long && replaceable(prev_char, after, form, relaxed) {
+                    rebuilt.push_str(chosen);
+                    count += 1;
+                    prev = chosen.chars().last();
+                } else {
+                    rebuilt.push_str(form);
+                    prev = form.chars().last();
+                }
+                rest = after;
             }
-            rest = after;
+            rebuilt.push_str(rest);
+            if count > 0 {
+                totals[slot] += count;
+                out = rebuilt;
+            }
         }
-        rebuilt.push_str(rest);
-        if count > 0 {
-            notes.push(format!("專名 {form} 統一為 {chosen}，共 {count} 處"));
-            out = rebuilt;
-        }
+        out_chunks.push(out);
     }
-    (out, notes)
+    let notes = replacements
+        .iter()
+        .zip(totals.iter())
+        .filter(|(_, count)| **count > 0)
+        .map(|((_, form, chosen), count)| format!("專名 {form} 統一為 {chosen}，共 {count} 處"))
+        .collect();
+    (out_chunks.concat(), notes)
 }
 
 /// 長段落依句界分行，避免文字牆。每段超過 260 漢字且至少四句時，
@@ -780,6 +863,381 @@ fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
         .collect()
 }
 
+/// 句法異常，插句與無主語殘句的通用標記偵測。
+/// 修訂時局部插補會留下三型異常。句首把字句只剩當作或作為的
+/// 名詞謂語而無主語，句首心理或意志動詞的短單子句無主語，
+/// 短主語加卻的轉折句與前句零詞彙重疊。門檻以單子句短句為限，
+/// 承前省略主語的長句與逗號子句鏈是正常敘述，不誤殺。
+/// 前兩型判不合格，轉折型只警告逐組確認。
+struct SyntaxIssue {
+    where_: String,
+    sentence: String,
+    reason: &'static str,
+    error: bool,
+}
+
+fn split_sentences(body: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    for c in body.chars() {
+        current.push(c);
+        if "。！？".contains(c) {
+            sentences.push(current.trim().to_string());
+            current = String::new();
+        }
+    }
+    if !current.trim().is_empty() {
+        sentences.push(current.trim().to_string());
+    }
+    sentences
+}
+
+fn syntax_issues(segments: &[ParsedSegment]) -> Vec<SyntaxIssue> {
+    const MENTAL_VERBS: &[&str] = &[
+        "後悔",
+        "懊悔",
+        "決意",
+        "決定",
+        "打算",
+        "企圖",
+        "試圖",
+        "想要",
+        "希望",
+        "知道",
+        "發現",
+        "看見",
+        "聽見",
+        "想起",
+        "意識到",
+        "明白",
+        "拒絕",
+        "答應",
+        "同意",
+        "選擇",
+        "寧可",
+        "寧願",
+    ];
+    let mut issues = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let where_ = format!("段 {} Ch. {}-{}", index + 1, segment.start, segment.end);
+        for paragraph in segment.body.split("\n\n") {
+            let sentences = split_sentences(paragraph);
+            for (i, sentence) in sentences.iter().enumerate() {
+                let hanzi = text::hanzi_count(sentence);
+                // 引文與對白的祈使或省略不算敘述殘句。
+                if sentence.contains('「') || sentence.contains('『') {
+                    continue;
+                }
+                let single_clause = !sentence.contains('，');
+                // 句首把或將加當作、作為、視為、當成，無主語且無事件
+                // 動詞，是前句計畫被句號切開的殘句。有主語或帶逗號
+                // 子句鏈的把字句是正常敘述。
+                if single_clause
+                    && hanzi <= 24
+                    && (sentence.starts_with('把') || sentence.starts_with('將'))
+                    && ["當作", "作為", "視為", "當成"]
+                        .iter()
+                        .any(|marker| sentence.contains(marker))
+                    && !["將來", "將近", "將軍", "將領", "把手", "把柄"]
+                        .iter()
+                        .any(|word| sentence.starts_with(word))
+                {
+                    issues.push(SyntaxIssue {
+                        where_: where_.clone(),
+                        sentence: sentence.clone(),
+                        reason: "句首把字句無主語，疑逗號子句被完整句切開",
+                        error: true,
+                    });
+                    continue;
+                }
+                // 句首心理或意志動詞短單子句無主語，疑局部插補。
+                // 希望是這類名詞化開頭與帶逗號的承前省略不算。
+                if single_clause
+                    && hanzi <= 18
+                    && let Some(verb) = MENTAL_VERBS
+                        .iter()
+                        .find(|verb| sentence.starts_with(**verb))
+                {
+                    let rest = &sentence[verb.len()..];
+                    if !rest.starts_with('是') && !rest.starts_with('的') {
+                        issues.push(SyntaxIssue {
+                            where_: where_.clone(),
+                            sentence: sentence.clone(),
+                            reason: "句首動詞無主語殘句，疑局部插補",
+                            error: true,
+                        });
+                        continue;
+                    }
+                }
+                // 短主語加卻的轉折句與前句零詞彙重疊，轉折無對照
+                // 前文，疑他段句子被插進本段。只警告逐組確認。
+                if single_clause
+                    && hanzi <= 22
+                    && i > 0
+                    && let Some(pos) = sentence.find('卻')
+                {
+                    let subject = &sentence[..pos];
+                    let subject_hanzi = text::hanzi_count(subject);
+                    if (1..=4).contains(&subject_hanzi)
+                        && bigram_dice(&sentences[i - 1], sentence) == 0.0
+                        && !sentences[i - 1].contains(subject)
+                    {
+                        issues.push(SyntaxIssue {
+                            where_: where_.clone(),
+                            sentence: sentence.clone(),
+                            reason: "轉折句與前句無詞彙重疊，疑插句",
+                            error: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    issues
+}
+
+/// 切片素材句，章號起訖與文字。只取表層骨架 FACT、關鍵引證與
+/// 退場去向，母題、鏡像、回扣與疑點是推論或跨章資訊，不進
+/// 摘要素材，避免推論搬運與後文揭露倒灌。
+struct MaterialSentence {
+    start: u64,
+    end: u64,
+    text: String,
+}
+
+fn chapter_tag(text: &str) -> Option<(u64, u64)> {
+    // 尾標（Ch. 41）或（Ch. 41-43），引證（Ch. 41｜。
+    let pos = text.find("Ch.")?;
+    let rest = text[pos + 3..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let start: u64 = digits.parse().ok()?;
+    let tail = &rest[digits.len()..];
+    if let Some(range) = tail.strip_prefix('-') {
+        let end_digits: String = range
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(end) = end_digits.parse() {
+            return Some((start, end));
+        }
+    }
+    Some((start, start))
+}
+
+fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
+    let mut out = Vec::new();
+    for line in slice.lines() {
+        let line = line.trim();
+        if line.contains("[FACT]") {
+            // 骨架句有尾標與句首章號兩種格式，逐句判定章號，
+            // 無標記者沿用同批前一句章號。
+            let mut current: Option<(u64, u64)> = None;
+            for chunk in line.split("[FACT]") {
+                for sentence in chunk.split('。') {
+                    let sentence = sentence.trim().trim_start_matches("- **表層劇情骨架**：");
+                    if sentence.is_empty() {
+                        continue;
+                    }
+                    if let Some(tag) = chapter_tag(sentence) {
+                        current = Some(tag);
+                    }
+                    let Some((start, end)) = current else {
+                        continue;
+                    };
+                    let cleaned = sentence
+                        .replace(&format!("（Ch. {start}-{end}）"), "")
+                        .replace(&format!("（Ch. {start}）"), "")
+                        .replace(&format!("（Ch.{start}-{end}）"), "")
+                        .replace(&format!("（Ch.{start}）"), "")
+                        .trim()
+                        .to_string();
+                    let cleaned = cleaned
+                        .strip_prefix(&format!("Ch. {start}"))
+                        .unwrap_or(&cleaned)
+                        .trim()
+                        .to_string();
+                    if text::hanzi_count(&cleaned) >= 4 {
+                        out.push(MaterialSentence {
+                            start,
+                            end,
+                            text: format!("{cleaned}。"),
+                        });
+                    }
+                }
+            }
+        } else if ((line.contains("（Ch.") && line.contains('｜'))
+            || (line.starts_with("- E") && line.contains("Ch.")))
+            && let Some((start, end)) = chapter_tag(line)
+        {
+            out.push(MaterialSentence {
+                start,
+                end,
+                text: line.trim_start_matches("- ").to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// 該段素材文字，只含段章號範圍內的骨架、引證與退場句。
+/// 批次切片涵蓋後續章節時，範圍外句子不進素材。
+fn segment_material_text(segment: &SummarySegment) -> String {
+    let mut parts = Vec::new();
+    for batch in &segment.batches {
+        let path = format!("accepted/L1_slices/L1_batch_{batch:03}.md");
+        if let Ok(slice) = schema::read(&path) {
+            for sentence in material_sentences(&slice) {
+                if sentence.start <= segment.end && sentence.end >= segment.start {
+                    parts.push(sentence.text);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// 實體紀錄全表，依 ID 分組保留全部紀錄供時序判定。
+fn entity_records() -> BTreeMap<String, Vec<EntityRecord>> {
+    let mut by_id: BTreeMap<String, Vec<EntityRecord>> = BTreeMap::new();
+    if let Ok(content) = schema::read("index/entities.jsonl") {
+        for line in content.lines().filter(|line| !line.trim().is_empty()) {
+            if let Ok(record) = serde_json::from_str::<EntityRecord>(line) {
+                by_id.entry(record.id.clone()).or_default().push(record);
+            }
+        }
+    }
+    by_id
+}
+
+/// 跨章洩漏警告，實體名稱在首次 valid_from 之前出現在摘要，
+/// 且該段素材文字沒有這個名稱。當段素材已提名的先提名後登記
+/// 實體不警告，其餘逐組確認是當章提名未明還是後文倒灌。
+fn leakage_warnings(segments: &[ParsedSegment], plan_segments: &[SummarySegment]) -> Vec<String> {
+    let by_id = entity_records();
+    let mut warnings = Vec::new();
+    for (index, (segment, plan)) in segments.iter().zip(plan_segments.iter()).enumerate() {
+        let material = segment_material_text(plan);
+        for (id, records) in &by_id {
+            let first = records
+                .iter()
+                .map(|record| record.effective_valid_from())
+                .min()
+                .unwrap_or_default();
+            if first <= segment.end {
+                continue;
+            }
+            let mut names: Vec<String> = Vec::new();
+            for record in records {
+                for name in std::iter::once(&record.name).chain(record.aliases.iter()) {
+                    if name.chars().count() >= 2 && !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            for name in names {
+                if segment.body.contains(&name) && !material.contains(&name) {
+                    warnings.push(format!(
+                        "跨章洩漏警告 段 {} Ch. {}-{} 出現實體 {id}「{name}」，首次 valid_from 為 Ch. {first}，且該段素材未提名，逐組確認是當章提名未明或改寫為未明",
+                        index + 1,
+                        segment.start,
+                        segment.end
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
+/// 實體備註中的未來實體名稱遮蔽。備註寫於當章卻提及尚未有效
+/// 的實體名稱時，該名稱不進素材包，改寫未明者。骨架與引證已
+/// 提名者是當段提名，保留不遮。
+fn redact_future_names(note: &str, future_names: &[String], material_text: &str) -> String {
+    let mut out = note.to_string();
+    for name in future_names {
+        if !material_text.contains(name.as_str()) {
+            out = out.replace(name.as_str(), "未明者");
+        }
+    }
+    out
+}
+
+/// 產出分段素材包，每段一檔。寫手與審核者只讀該段素材包，
+/// 不讀切片、recap 與 index 全量。素材只含段章號範圍骨架、
+/// 引證、退場與該時點有效且與素材相關的實體。
+pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
+    let data = schema::load_typed::<SummaryPlan>(plan_path)?;
+    let by_id = entity_records();
+    for segment in &data.segments {
+        let text = segment_material_text(segment);
+        let mut pack = format!(
+            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，範圍 {}-{} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n\n## 該時點有效實體\n\n",
+            segment.segment,
+            segment.start,
+            segment.end,
+            segment.target_words,
+            segment.min_words,
+            segment.max_words,
+            text
+        );
+        // 首次有效章號晚於段末的實體名稱，備註中出現時遮蔽。
+        let mut future_names: Vec<String> = Vec::new();
+        for records in by_id.values() {
+            let first = records
+                .iter()
+                .map(|record| record.effective_valid_from())
+                .min()
+                .unwrap_or_default();
+            if first > segment.end {
+                for record in records {
+                    for name in std::iter::once(&record.name).chain(record.aliases.iter()) {
+                        if name.chars().count() >= 2 && !future_names.contains(name) {
+                            future_names.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        future_names.sort_by_key(|name| std::cmp::Reverse(name.chars().count()));
+        for (id, records) in &by_id {
+            // 該時點有效紀錄取 valid_from 不晚於段末的最後一筆，
+            // 後續紀錄的名稱、別名與備註不進素材包。
+            let Some(record) = records
+                .iter()
+                .rfind(|record| record.effective_valid_from() <= segment.end)
+            else {
+                continue;
+            };
+            let relevant = std::iter::once(&record.name)
+                .chain(record.aliases.iter())
+                .any(|name| name.chars().count() >= 2 && text.contains(name.as_str()))
+                || (segment.start..=segment.end).contains(&record.chapter);
+            if relevant {
+                let aliases = if record.aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", record.aliases.join("、"))
+                };
+                pack.push_str(&format!(
+                    "- {id} {}{aliases} {} Ch. {} {}\n",
+                    record.name,
+                    record.status,
+                    record.chapter,
+                    redact_future_names(&record.note, &future_names, &text)
+                ));
+            }
+        }
+        let path = format!("{out_dir}/segment_{:03}.md", segment.segment);
+        schema::write(&path, &pack)?;
+    }
+    println!(
+        "已產出 {} 段素材包至 {out_dir}，每段只含該段章號範圍素材與該時點有效實體",
+        data.segments.len()
+    );
+    Ok(0)
+}
+
 pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?;
@@ -855,6 +1313,30 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             );
         }
     }
+    // 句法異常是插句的確定性 gate，無主語殘句不合格，
+    // 轉折無對照前文只警告逐組確認。
+    let mut syntax_warnings = 0usize;
+    for issue in syntax_issues(&parsed) {
+        if issue.error {
+            ok = false;
+            println!(
+                "句法異常不合格 {}「{}」{}，整段重排後重跑 check",
+                issue.where_, issue.sentence, issue.reason
+            );
+        } else {
+            syntax_warnings += 1;
+            println!(
+                "句法異常警告 {}「{}」{}，逐組確認",
+                issue.where_, issue.sentence, issue.reason
+            );
+        }
+    }
+    // 跨章洩漏只警告，實體首次有效章號晚於本段且素材未提名者
+    // 逐組確認，當章提名未明可保留，後文倒灌要改寫為未明。
+    let leakage = leakage_warnings(&parsed, segments);
+    for warning in &leakage {
+        println!("{warning}");
+    }
     let groups = groups_for(&content);
     let hits = name_variant_hits(&content, &groups);
     for (id, chosen, forms) in &hits {
@@ -880,6 +1362,12 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
         println!(
             "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組",
             adjacent.len()
+        );
+    }
+    if syntax_warnings > 0 || !leakage.is_empty() {
+        println!(
+            "句法與洩漏檢查，句法警告 {syntax_warnings} 組，跨章洩漏警告 {} 組",
+            leakage.len()
         );
     }
     println!(
@@ -1221,6 +1709,89 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(name_variant_hits("甲乙丙丁現身", &groups).len(), 1);
         assert!(name_variant_hits("甲乙·丙丁現身，甲乙離開", &groups).is_empty());
+    }
+
+    #[test]
+    fn syntax_issues_catch_inserted_fragments_not_normal_narration() {
+        // 三例來自實書修訂插句，逗號子句被句號切開、無主語殘句
+        // 與轉折無對照前文各一型。
+        let bad = parse_segments(
+            "## Ch. 32-32\n他想起留信的懇求，屠村的景象成了揮之不去的噩夢。後悔沒有聽她的話留在原地。戒嚴的原因至此揭曉。\n\n## Ch. 39-39\n他決定先去找對方重新談判。把情報與採礦權當作談判的籌碼。目標轉為借同盟阻止襲擊。\n\n## Ch. 50-50\n坐騎負傷仍載著他逃亡。地龍的忠心救了他一命。聯軍卻以自主參戰拒絕成為他的重擔。\n",
+        );
+        let issues = syntax_issues(&bad);
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues.iter().filter(|issue| issue.error).count(), 2);
+        assert_eq!(issues.iter().filter(|issue| !issue.error).count(), 1);
+        // 正常敘述不誤殺，有主語的把字句、承前省略的逗號子句鏈、
+        // 名詞化希望是與有對照前文的轉折句都放行。
+        let clean = parse_segments(
+            "## Ch. 1-1\n他把情報當作談判的籌碼，低頭求助。把信交給她，轉身離開宅邸。他後悔沒有聽她的話。希望是溫柔的毒藥。她聽完警告，她卻嚴厲斥責他。劍術指導嚴厲卻不留情面，他的身體跟不上。\n",
+        );
+        assert!(syntax_issues(&clean).is_empty());
+    }
+
+    #[test]
+    fn prefix_short_name_aligned_when_full_name_in_segment() {
+        // 簡稱與全名同段出現時統一里形，後接動詞也替換。
+        // 一般詞彙理由裡與由裡面不誤改，無全名同段時不放寬。
+        let groups = vec![
+            NameGroup {
+                id: "E022".to_string(),
+                chosen: "由里烏斯".to_string(),
+                variants: vec!["由裡烏斯".to_string(), "由里烏斯".to_string()],
+            },
+            NameGroup {
+                id: "E022".to_string(),
+                chosen: "由里".to_string(),
+                variants: vec!["由裡".to_string(), "由里".to_string()],
+            },
+        ];
+        let (out, _) = unify_names(
+            "## Ch. 45-46\n他率援軍轉往領地，由裡烏斯化名由裡率隊，理由裡沒有由裡面。\n\n## Ch. 47-47\n化名由裡率隊，理由裡沒有。\n",
+            &groups,
+        );
+        assert!(out.contains("由里烏斯化名由里率隊，理由裡沒有由裡面"));
+        assert!(out.contains("化名由裡率隊，理由裡沒有"));
+        assert_eq!(
+            name_variant_hits("## Ch. 45-46\n由裡烏斯化名由裡率隊。\n", &groups).len(),
+            2
+        );
+        assert!(name_variant_hits("## Ch. 45-46\n由里烏斯化名由里率隊。\n", &groups).is_empty());
+    }
+
+    #[test]
+    fn material_sentences_isolate_chapter_range() {
+        // 骨架尾標與句首章號兩格式都逐句切，母題與疑點不進素材，
+        // 後續章節句子不混入本段素材。
+        let slice = "### [Batch 005 | Ch. 14 - 16 | 標題]\n- **表層劇情骨架**：[FACT] 羅茲瓦爾夜間外出，村童失蹤（Ch.16）。[FACT] 後文才揭露的機制在此出現（Ch.44）。\n- **母題變異（Delta）**：[INFERENCE] 推論不進素材。\n- **關鍵原文引證**：\n  - 「不要死啊。」（Ch. 16｜說話者：雷姆｜語境：正常｜用途：哭喊） Q005-7\n  - 「後文引文。」（Ch. 44｜說話者：某人｜語境：正常｜用途：後文） Q005-8\n- **疑點與反證**：某人身分未明，後文名字在此出現。\n";
+        let sentences = material_sentences(slice);
+        let in_range: Vec<&str> = sentences
+            .iter()
+            .filter(|sentence| sentence.start <= 16 && sentence.end >= 16)
+            .map(|sentence| sentence.text.as_str())
+            .collect();
+        assert_eq!(in_range.len(), 2);
+        assert!(in_range.iter().all(|text| !text.contains("後文")));
+        let headed = "- **表層劇情骨架**：[FACT] Ch. 12他離宅監視。Ch. 12她疑他為魔女教。Ch. 13他跳崖重置。\n";
+        let sentences = material_sentences(headed);
+        assert_eq!(sentences.len(), 3);
+        assert_eq!(sentences[1].start, 12);
+        assert!(sentences[1].text.contains("魔女教"));
+        assert_eq!(sentences[2].start, 13);
+    }
+
+    #[test]
+    fn future_entity_name_in_note_redacted_not_material_mention() {
+        let future = vec!["嘉飛爾".to_string(), "聖域".to_string()];
+        assert_eq!(
+            redact_future_names("飛往嘉飛爾處，今晚不歸", &future, "羅茲瓦爾夜間外出。"),
+            "飛往未明者處，今晚不歸"
+        );
+        // 骨架已提名者是當段提名，備註保留。
+        assert_eq!(
+            redact_future_names("前往聖域", &future, "眾人前往聖域。"),
+            "前往聖域"
+        );
     }
 
     #[test]

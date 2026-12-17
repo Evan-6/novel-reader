@@ -122,6 +122,11 @@ const CONVERSION_FIXES: &[(&str, &str)] = &[
     ("鐵煉互相", "鐵鏈互相"),
     ("鐵煉聲", "鐵鏈聲"),
     ("鎖煉", "鎖鏈"),
+    // 揹是背負義，違背的背是違反義。摺是折疊義，折磨的折是摧折義。
+    // s2tw 詞組字典會把違背轉成違揹、折磨轉成摺磨，只收這兩個
+    // 通用詞組，揹包、揹負、摺紙、摺疊等正常用法不動。
+    ("違揹", "違背"),
+    ("摺磨", "折磨"),
 ];
 
 fn fix_conversion(s: &str) -> String {
@@ -445,6 +450,12 @@ mod tests {
         assert!(conversion_residues("唯一齣路").contains(&"唯一齣路"));
         assert!(!conversion_residues("他不準說").is_empty());
         assert!(conversion_residues("不是只會，唯一出路，不准說").is_empty());
+        // 違背與折磨不被 s2tw 轉壞，揹負與摺疊等正常用法不誤改。
+        assert_eq!(clean("違背意願，折磨了他"), "違背意願，折磨了他");
+        assert_eq!(clean("违背意愿，折磨了他"), "違背意願，折磨了他");
+        assert_eq!(clean("揹包與揹負，摺紙與摺疊"), "揹包與揹負，摺紙與摺疊");
+        assert!(conversion_residues("違揹意願").contains(&"違揹"));
+        assert!(conversion_residues("摺磨他").contains(&"摺磨"));
     }
 
     #[test]

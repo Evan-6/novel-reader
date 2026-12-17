@@ -197,6 +197,15 @@ enum SummaryCommand {
         #[arg(long)]
         fix: bool,
     },
+    /// 產出分段素材包，只含該段章號範圍素材與該時點有效實體
+    Material {
+        /// 計畫檔路徑
+        #[arg(long, default_value = summary::PLAN)]
+        plan: String,
+        /// 素材包目錄
+        #[arg(long, default_value = "staging/summary_material")]
+        out: String,
+    },
     /// 組裝分段檔為 accepted/summary.md，標題與字形由程式保證
     Assemble {
         /// 計畫檔路徑
@@ -357,6 +366,9 @@ fn run(cli: Cli) -> Result<i32> {
                     summary::fix_summary(&file, &plan)?;
                 }
                 return summary::check_summary(&file, &plan);
+            }
+            SummaryCommand::Material { plan, out } => {
+                return summary::material(&plan, &out);
             }
             SummaryCommand::Assemble {
                 plan,
