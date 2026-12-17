@@ -22,17 +22,27 @@ fn normalize_quotes(s: &str) -> String {
         .collect()
 }
 
+/// s2tw 過度轉換還原。克制與執念在臺灣正體本來就寫克與念，
+/// OpenCC 卻轉成剋制與執唸，轉換後還原這類通用詞彙，
+/// 不涉及任何作品專名。相剋與唸書等正確用法不受影響，
+/// 因為還原只認完整的錯誤詞形。
+fn restore_overconverted(s: String) -> String {
+    s.replace("剋制", "克制").replace("執唸", "執念")
+}
+
 pub fn clean(s: &str) -> String {
     if s.is_ascii() {
         return s.to_owned();
     }
-    converter::convert(&[normalize_quotes(s)])
-        .unwrap_or_else(|err| {
-            eprintln!("繁簡轉換失敗：{err:#}");
-            std::process::exit(1)
-        })
-        .pop()
-        .unwrap()
+    restore_overconverted(
+        converter::convert(&[normalize_quotes(s)])
+            .unwrap_or_else(|err| {
+                eprintln!("繁簡轉換失敗：{err:#}");
+                std::process::exit(1);
+            })
+            .pop()
+            .unwrap(),
+    )
 }
 
 /// 回報原文與最終選定寫法的差異，避免把經證據還原的專名再次判錯。
@@ -148,7 +158,10 @@ pub fn clean_checked(s: &str) -> Result<String> {
 /// 每章一次傳輸，各段獨立分詞，逐段核對 Unicode 座標。
 pub fn clean_segments(segments: &[String]) -> Result<Vec<String>> {
     let input: Vec<_> = segments.iter().map(|s| normalize_quotes(s)).collect();
-    let out = converter::convert(&input)?;
+    let out: Vec<String> = converter::convert(&input)?
+        .into_iter()
+        .map(restore_overconverted)
+        .collect();
     if out
         .iter()
         .zip(segments)
@@ -270,6 +283,8 @@ mod tests {
     fn s2tw_length_guard() {
         assert_eq!(clean_checked("风起了").unwrap(), "風起了");
         assert_eq!(clean("“灯”"), "「燈」");
+        assert_eq!(clean("克制冲动，执念很深"), "克制衝動，執念很深");
+        assert_eq!(clean("相克与念书"), "相剋與唸書");
     }
 
     #[test]

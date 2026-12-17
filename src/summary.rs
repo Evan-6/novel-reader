@@ -495,8 +495,9 @@ fn dotless_name_groups(records: &[(String, String, String)]) -> Vec<NameGroup> {
 }
 
 /// 從 index 最新紀錄收集實體名稱與別名，依字形相近分組。
-/// 選定寫法以 L1 切片出現次數最高者為準，切片是摘要素材，
-/// 寫法以素材多數為準，不硬編碼任何人名。
+/// 組內含 canonical 名稱或其簡稱時選定 canonical，別名不因
+/// 切片出現次數較高而取代正式名。組內無 canonical 時選定
+/// 寫法以 L1 切片出現次數最高者為準，不硬編碼任何人名。
 fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameGroup> {
     let dotless_records: Vec<(String, String, String)> = latest
         .values()
@@ -553,17 +554,28 @@ fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameG
                 }
             }
             if group.len() > 1 {
-                let chosen = group
-                    .iter()
-                    .max_by(|a, b| {
-                        slices
-                            .matches(a.as_str())
-                            .count()
-                            .cmp(&slices.matches(b.as_str()).count())
-                            .then(b.chars().count().cmp(&a.chars().count()))
-                    })
-                    .expect("變體組非空")
-                    .clone();
+                // 組內含 canonical 全名或其簡稱時固定選 canonical，
+                // 別名只是待統一的變體。暱稱別名與正式簡稱字形相近
+                // 時會被分進同組，若以切片次數選定，對白中常見的
+                // 暱稱會反過來取代敘述用的正式名。組內無 canonical
+                // 時才以切片多數寫法為準。
+                let canonical = [short_name.as_str(), record.name.as_str()]
+                    .into_iter()
+                    .find(|form| group.iter().any(|g| g == form));
+                let chosen = match canonical {
+                    Some(form) => form.to_string(),
+                    None => group
+                        .iter()
+                        .max_by(|a, b| {
+                            slices
+                                .matches(a.as_str())
+                                .count()
+                                .cmp(&slices.matches(b.as_str()).count())
+                                .then(b.chars().count().cmp(&a.chars().count()))
+                        })
+                        .expect("變體組非空")
+                        .clone(),
+                };
                 groups.push(NameGroup {
                     id: record.id.clone(),
                     chosen,
@@ -955,6 +967,11 @@ fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
         .collect()
 }
 
+/// 替換字元代表上游文字已遺失，組裝與 check 都不得放行。
+fn replacement_char_count(body: &str) -> usize {
+    body.matches('\u{fffd}').count()
+}
+
 struct SyntaxIssue {
     where_: String,
     sentence: String,
@@ -1063,17 +1080,44 @@ fn redact_future_names(note: &str, future_names: &[String], material_text: &str)
 pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let evidence = Evidence::load(&data)?;
+    let mut uncovered_total = 0usize;
     for segment in &data.segments {
         let text = evidence.text(segment);
+        // 段內章號若無任何骨架或引證覆蓋，素材包明示缺口，
+        // 避免寫手無聲漏章，調度者據此回查 L1 切片補素材。
+        let uncovered: Vec<String> = (segment.start..=segment.end)
+            .filter(|chapter| {
+                !text.lines().any(|line| {
+                    line.strip_prefix("[Ch. ")
+                        .and_then(|rest| rest.split(']').next())
+                        .and_then(|range| range.split_once('-'))
+                        .and_then(|(a, b)| {
+                            Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+                        })
+                        .is_some_and(|(a, b)| a <= *chapter && *chapter <= b)
+                })
+            })
+            .map(|chapter| format!("Ch. {chapter}"))
+            .collect();
+        uncovered_total += uncovered.len();
+        let coverage = if uncovered.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n素材缺口警告，本段 {} 無骨架或引證覆蓋，寫手不得憑先驗知識補寫，回報調度者回查 L1 切片。\n",
+                uncovered.join("、")
+            )
+        };
         let mut pack = format!(
-            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，範圍 {}-{} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n\n## 該時點有效實體\n\n",
+            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，範圍 {}-{} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
             segment.segment,
             segment.start,
             segment.end,
             segment.target_words,
             segment.min_words,
             segment.max_words,
-            text
+            text,
+            coverage
         );
         let mut future_names: Vec<String> = evidence
             .future(segment.end)
@@ -1107,6 +1151,9 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
         "已產出 {} 段素材包至 {out_dir}，每段只含該段章號範圍素材與該時點有效實體",
         data.segments.len()
     );
+    if uncovered_total > 0 {
+        println!("素材缺口警告，共 {uncovered_total} 章無骨架或引證覆蓋，詳見各段素材包");
+    }
     Ok(0)
 }
 
@@ -1204,6 +1251,18 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
                 segment.end,
                 incomplete.paragraph,
                 incomplete.tail
+            );
+        }
+    }
+    for (index, segment) in parsed.iter().enumerate() {
+        let count = replacement_char_count(&segment.body);
+        if count > 0 {
+            ok = false;
+            println!(
+                "文字遺失不合格 段 {} Ch. {}-{} 含 {count} 個替換字元，整段重排並補回原字後重跑 check",
+                index + 1,
+                segment.start,
+                segment.end
             );
         }
     }
@@ -1533,6 +1592,30 @@ mod tests {
     }
 
     #[test]
+    fn nickname_alias_never_replaces_canonical_short_name() {
+        // 暱稱別名與正式簡稱字形相近而同組時，即使暱稱在切片
+        // 對白中出現次數遠高於正式名，選定寫法仍為 canonical
+        // 簡稱，敘述中的正式名不被暱稱取代。
+        let record: EntityRecord = serde_json::from_value(serde_json::json!({
+            "id": "E01", "record_type": "entity", "name": "甲乙丙丁·戊己",
+            "aliases": ["甲乙丙丁", "甲乙親"], "chapter": 1, "note": "",
+            "status": "active", "category": "character"
+        }))
+        .unwrap();
+        let latest: BTreeMap<&str, &EntityRecord> =
+            [(record.id.as_str(), &record)].into_iter().collect();
+        let slices = "甲乙親來了。".repeat(20) + "甲乙丙丁現身。";
+        let groups = name_groups(latest, &slices);
+        let group = groups
+            .iter()
+            .find(|group| group.variants.iter().any(|v| v == "甲乙親"))
+            .expect("暱稱應與正式簡稱同組");
+        assert_eq!(group.chosen, "甲乙丙丁");
+        let (out, _) = unify_names("甲乙親逼問他，甲乙丙丁隨後離開。", &groups);
+        assert_eq!(out, "甲乙丙丁逼問他，甲乙丙丁隨後離開。");
+    }
+
+    #[test]
     fn proper_name_li_unified_with_guard() {
         // 音譯專名裡形統一為里形，二字簡稱只在之字結構替換，
         // 理由裡、由裡面等一般詞彙不誤改。
@@ -1604,6 +1687,12 @@ mod tests {
         assert_eq!(found[0].paragraph, 1);
         assert!(found[0].tail.ends_with('，'));
         assert!(incomplete_sentences(&parsed[1].body).is_empty());
+    }
+
+    #[test]
+    fn replacement_chars_counted() {
+        assert_eq!(replacement_char_count("甲\u{fffd}\u{fffd}乙。"), 2);
+        assert_eq!(replacement_char_count("完整文字。"), 0);
     }
 
     #[test]
