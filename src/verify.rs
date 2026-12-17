@@ -1576,7 +1576,11 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let next_ok = batch >= 1
         && batch <= manifest.batches.len()
         && (1..batch).all(|j| progress.l1_status(j as u64) == Some(BatchStatus::Verified))
-        && progress.l1_status(batch as u64) == Some(BatchStatus::Pending);
+        // 缺狀態視為 pending，與 orchestrate 派發判定一致，避免派了卻驗不了。
+        && matches!(
+            progress.l1_status(batch as u64),
+            None | Some(BatchStatus::Pending)
+        );
     schema::check(next_ok, "非下一批")?;
     let b = manifest.batches[batch - 1].clone();
     let start = b.start as i64;

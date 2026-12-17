@@ -123,6 +123,15 @@ fn pipeline_end_to_end() {
         b1["end"].as_u64().unwrap() as usize,
     );
     stage_batch(book, 1, s1, e1);
+    // progress 缺該批狀態時視為 pending，與 orchestrate 派發判定一致。
+    let progress = std::fs::read_to_string(book.join("progress.json")).unwrap();
+    std::fs::write(
+        book.join("progress.json"),
+        progress
+            .replace("\"1\": \"pending\",", "")
+            .replace("\"1\":\"pending\",", ""),
+    )
+    .unwrap();
     let out = run_ok(book, &["verify", "1", "--selfcheck"]);
     assert!(out.contains("checked"), "{out}");
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
