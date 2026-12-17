@@ -454,11 +454,16 @@ pub fn bounded(start: usize, end: usize) -> Result<Value> {
     }
     let batches = &manifest.batches;
     let mut quotes: Vec<QuoteRecord> = Vec::new();
+    let mut source = None;
     for mut quote in schema::rows_typed::<QuoteRecord>(QUOTES)?
         .into_iter()
         .filter(|q| start as u64 <= q.chapter_id && q.chapter_id <= end as u64)
     {
-        schema::validate_quote(&manifest, &quote)?;
+        let raw = match &source {
+            Some(raw) => raw,
+            None => source.insert(schema::original(&manifest)?),
+        };
+        schema::validate_quote(raw, &manifest, &quote)?;
         let batch = quote.batch.unwrap_or_default() as usize;
         schema::check(1 <= batch && batch <= batches.len(), "引文批次越界")?;
         if batches[batch - 1].end > end as u64 {
@@ -561,6 +566,7 @@ pub fn finish(i: usize) -> Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut filled = String::new();
     let mut cursor = 0;
+    let raw = schema::original(&manifest)?;
     for hit in pattern.captures_iter(items_text) {
         let whole = hit.get(0).unwrap();
         let key = hit[1].to_string();
@@ -569,7 +575,7 @@ pub fn finish(i: usize) -> Result<()> {
             "引文重複或越界",
         )?;
         let quote = &quotes[&key];
-        schema::validate_quote(&manifest, quote)?;
+        schema::validate_quote(&raw, &manifest, quote)?;
         seen.insert(key.clone());
         selected.push(key.clone());
         filled.push_str(&items_text[cursor..whole.start()]);

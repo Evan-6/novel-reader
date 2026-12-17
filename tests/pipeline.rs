@@ -47,7 +47,7 @@ fn fixture_book() -> tempfile::TempDir {
     dir
 }
 
-fn stage_batch(book: &Path, batch: usize, start: usize, _end: usize) {
+fn stage_batch(book: &Path, batch: usize, start: usize, end: usize) {
     let (state, delta) = if batch == 1 {
         (
             serde_json::json!({
@@ -71,7 +71,7 @@ fn stage_batch(book: &Path, batch: usize, start: usize, _end: usize) {
     let entries = serde_json::json!({
         "batch": batch,
         "title": "測試",
-        "skeleton": "[FACT] 事件",
+        "skeleton": format!("[FACT] 起風（Ch. {start}）。回家（Ch. {}）。燈亮（Ch. {end}）。",(start+end)/2),
         "breakpoint": "無",
         "motif": "無",
         "mirror": "對照",
@@ -275,6 +275,13 @@ fn summary_assemble_normalizes_segments() {
     );
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
     run_ok(book, &["summary", "plan", "--hanzi-per-segment", "120"]);
+    run_ok(book, &["summary", "material"]);
+    let first =
+        std::fs::read_to_string(book.join("staging/summary_material/segment_001.md")).unwrap();
+    let last =
+        std::fs::read_to_string(book.join("staging/summary_material/segment_002.md")).unwrap();
+    assert!(first.contains("[Ch. 1-1] 起風") && !first.contains("[Ch. 17-17]"));
+    assert!(last.contains("[Ch. 17-17] 燈亮") && !last.contains("[Ch. 1-1]"));
     // 分段檔混入簡體與自帶錯誤標題，組裝時由程式重建。
     let plan: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
@@ -295,6 +302,36 @@ fn summary_assemble_normalizes_segments() {
     let summary = std::fs::read_to_string(book.join("accepted/summary.md")).unwrap();
     assert!(summary.starts_with("## Ch. 1-10\n風"), "{summary}");
     assert!(!summary.contains("999"), "{summary}");
+    let target = book.join("accepted/summary.md");
+    write(&target, &summary.replacen("風", "风", 1));
+    let mixed = run(book, &["summary", "check"]);
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stdout).contains("轉換殘留"));
+    run_ok(book, &["summary", "check", "--fix"]);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), summary);
+    write(
+        &book.join("staging/summary_segments/segment_001.md"),
+        "未完成，",
+    );
+    assert!(!run(book, &["summary", "assemble"]).status.success());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), summary);
+    let wrong = summary.replacen("Ch. 1-10", "Ch. 8-10", 1);
+    write(&target, &wrong);
+    assert!(!run(book, &["summary", "check", "--fix"]).status.success());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), wrong);
+    write(&target, &summary);
+    let slice_path = book.join("accepted/L1_slices/L1_batch_001.md");
+    let slice = std::fs::read_to_string(&slice_path).unwrap();
+    write(
+        &slice_path,
+        "- **表層劇情骨架**：[FACT] 前段有證據（Ch. 1）。",
+    );
+    let missing = run(book, &["summary", "material"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("段 2 缺少"));
+    write(&slice_path, &slice);
+    write(&book.join("index/entities.jsonl"), "{broken}");
+    assert!(!run(book, &["summary", "check"]).status.success());
 }
 
 fn stage_entries(book: &Path, skeleton: &str) {
@@ -432,4 +469,95 @@ fn entries_reject_foreign_tokens_and_overlong_skeleton() {
     );
     assert!(combined.contains("超過本批上限 250"), "{combined}");
     assert!(!book.join("staging/L1_batch_001.md").exists());
+}
+
+#[test]
+fn lookup_and_import_share_unicode_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    let prefix = "\u{feff}第一章 開端\r\n😀甲。\r## 第２回 中段\u{2028}　";
+    let phrase = "星光落在湖面";
+    let raw = format!("{prefix}{phrase}。\u{2029}第三節 尾聲\n乙。");
+    write(&book.join("raw/book.txt"), &raw);
+    run_ok(book, &["preprocess", "raw/book.txt"]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["chapters"].as_array().unwrap().len(), 3);
+    let quote: serde_json::Value = serde_json::from_str(&run_ok(
+        book,
+        &["lookup", "quote", "raw/book.txt", "2", phrase],
+    ))
+    .unwrap();
+    assert_eq!(quote["start"], prefix.chars().count());
+    assert_eq!(quote["start"], manifest["chapters"][1]["spans"][0][0]);
+    assert_eq!(
+        quote["end"],
+        prefix.chars().count() + phrase.chars().count()
+    );
+    let range = run_ok(book, &["lookup", "range", "raw/book.txt", "2", "3"]);
+    assert!(range.contains(phrase) && range.contains("乙。") && !range.contains("甲。"));
+}
+
+#[test]
+fn verify_rejects_changed_source_before_publication() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    stage_batch(book, 1, 1, 17);
+    let progress = std::fs::read(book.join("progress.json")).unwrap();
+    write(&book.join("raw/a.txt"), "第一章 修改後的來源");
+    let out = run(book, &["verify", "1", "--publish"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("來源已變更"));
+    assert_eq!(std::fs::read(book.join("progress.json")).unwrap(), progress);
+}
+
+#[test]
+fn quote_preserves_context_at_word_boundaries() {
+    let dir = fixture_book();
+    let book = dir.path();
+    let raw = "第一章😀\r\n皇后回宫，头发很长。\r\n  风起了。";
+    write(&book.join("raw/a.txt"), raw);
+    for expected in ["后回宮", "髮很長", "髮很長。\r\n  風起了"] {
+        let input = expected.replace("\r\n  ", "");
+        let q: serde_json::Value = serde_json::from_str(&run_ok(
+            book,
+            &["lookup", "quote", "raw/a.txt", "1", &input],
+        ))
+        .unwrap();
+        assert_eq!(q["text"], expected);
+        assert_eq!(
+            q["end"].as_u64().unwrap() - q["start"].as_u64().unwrap(),
+            expected.chars().count() as u64
+        );
+    }
+}
+
+#[test]
+fn reading_text_is_converted_once_and_hashed_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    let source = "raw/说明.txt";
+    write(
+        &book.join(source),
+        "第一章 開始\n获准同赴，资金发放。\n唯一出路。\n",
+    );
+    run_ok(book, &["preprocess", source]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["path"], source);
+    for (file, key) in [
+        ("chapters/ch_0001.txt", "chapters"),
+        ("batches/batch_001.txt", "batches"),
+    ] {
+        use sha2::{Digest, Sha256};
+        let data = std::fs::read_to_string(book.join(file)).unwrap();
+        assert!(data.contains("獲准同赴，資金發放。"), "{data}");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(data.as_bytes())),
+            manifest[key][0]["sha"]
+        );
+    }
 }

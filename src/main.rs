@@ -8,6 +8,7 @@ mod orchestrate;
 mod preprocess;
 mod prompts;
 mod schema;
+mod source;
 mod spotcheck;
 mod stages;
 mod summary;
@@ -363,7 +364,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
             SummaryCommand::Check { file, plan, fix } => {
                 if fix {
-                    summary::fix_summary(&file, &plan)?;
+                    return summary::fix_summary(&file, &plan);
                 }
                 return summary::check_summary(&file, &plan);
             }
@@ -403,7 +404,9 @@ fn run(cli: Cli) -> Result<i32> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let result = run(Cli::parse());
+    text::converter::shutdown();
+    match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
             eprintln!("{err:#}");

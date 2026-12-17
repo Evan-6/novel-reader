@@ -1412,7 +1412,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     if fix || publish {
         fix_staging(batch)?;
     }
-    schema::original(&manifest)?;
+    let raw = schema::original(&manifest)?;
     let key = format!("L1_batch_{batch:03}.md");
     let report = schema::read(&format!("staging/{key}"))?;
     let mut state = schema::read("staging/rolling_state.next.md")?;
@@ -1704,8 +1704,8 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
                 start <= chapter as i64 && chapter as i64 <= end,
                 "引文章號越界",
             )?;
-            let mut q = schema::locate(&manifest, chapter, &quote_text)?;
-            schema::validate_quote(&manifest, &q)?;
+            let mut q = schema::locate(&raw, &manifest, chapter, &quote_text)?;
+            schema::validate_quote(&raw, &manifest, &q)?;
             let qid = format!("Q{batch:03}-{}", found.len() + 1);
             q.id = Some(qid.clone());
             q.batch = Some(batch as u64);

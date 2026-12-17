@@ -2,12 +2,15 @@
 
 長篇中文小說可查證分析管線。逐批閱讀產出切片、實體與伏筆索引、分段劇情摘要，再做分篇與跨篇分析。引文回原文驗證。本 repo 不含小說正文與分析成果。
 
+匯入與直接檢索共用章標、換行與字元座標規則。章號依來源順序從 1 起算。引文的 `start`、`end` 以解碼後的 Unicode 字元計算，從 0 起算，右端不含。UTF-8 BOM 佔一個位置，CRLF 佔兩個。直接檢索保留章標及未過濾的原文。驗證指令會核對來源雜湊，同一次執行的所有引文共用這份原文，下一次執行會重新核對。
+
 ## 建置
 
-需要 Rust stable，Edition 2024。
+需要 Rust stable（Edition 2024）、Node.js 22 或 26 和 npm。請在專案根目錄執行下列命令。
 
 ```bash
-cargo build --release
+npm ci --ignore-scripts
+cargo build --release --locked
 ```
 
 執行檔在 `target/release/novel-reader`，以下範例假設它已在 PATH。書目錄用 `--book <DIR>` 指定，或在書目錄內執行。指令細節看 `novel-reader <指令> --help`，完整規格看 SPEC.md。
@@ -36,12 +39,15 @@ L1 全部驗收後產摘要，預設每 20000 漢字原文一段 500 字：
 
 ```bash
 novel-reader summary plan
+novel-reader summary material
 # 依 prompts/summary.md 專用摘要 skill 逐段寫入 staging/summary_segments/
 novel-reader summary assemble
 # 另一名審核子代理依 prompts/summary_review.md 輸出結構化修訂點，寫手辯論後整段重排
 novel-reader summary assemble
 novel-reader summary check --fix
 ```
+
+每筆骨架事實須標明章號，例如 `[FACT] 守衛封城（Ch. 12）。`。素材章號須完整落在段內，跨界事件應按原文拆分。任一段完全沒有可用素材時，先核對 L1 切片。組裝與修復通過驗證才會寫入，失敗時原檔保持不變。
 
 摘要寫手與審核者必須是不同子代理。審核只給附證據的修訂點，寫手整段重排，禁止段尾插補、終結事件後倒帶與同句分句回音。未明與主語判定須引素材證據，插敘不用順時序詞硬接主線。修訂後重跑 assemble 與 check，去重、專名、字形、字數與語句完整性全過才放行。
 
@@ -63,3 +69,11 @@ cargo fmt --check
 ```
 
 書資料目錄已列入 `.gitignore`，不要把正文與分析成果推上 repo。
+
+## 繁簡轉換與引文
+
+閱讀版使用官方 OpenCC 與 opencc-jieba 1.4.2，配置為 `s2tw_jieba.json`。每次命令在本機啟動一個 Node.js 程序並重用詞典，正文不會傳送到網路。執行時需保留 Node.js 及專案的 `node_modules`。搬移專案後可用 `NOVEL_READER_HOME` 指向包含該目錄的專案根目錄。安裝方式適用於官方有提供預編譯套件的平台。
+
+原始 TXT 保留不動。每章整批傳入，各段獨立分詞並驗證字元長度。閱讀本完成轉換後才計算雜湊，寫入章節與批次檔時沿用相同文字。引文以完整段落的轉換結果按原始座標截取。分詞仍可能誤判量詞、髮色及專名，審核時請對照段內證據。
+
+`summary check` 會比對轉換及段內專名統一後的結果，每段最多顯示八處差異。若舊書的閱讀版字形與目前轉換結果不同，請在獨立書目錄重新匯入。

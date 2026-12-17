@@ -10,3 +10,4 @@ progress.json
 .transaction
 reports/
 *.upstream.md
+/node_modules/

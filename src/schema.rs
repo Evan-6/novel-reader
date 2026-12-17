@@ -104,8 +104,6 @@ pub enum DocumentKind {
     Json,
     /// JSONL 索引：逐行 JSON 字串值 s2tw，欄位順序照原紀錄。
     Jsonl,
-    /// 純文字閱讀本：只做 s2tw，與批次原文座標對齊，不動標點。
-    ReadingText,
     /// 不正規化：進度與交易等程式狀態檔。
     Raw,
 }
@@ -113,7 +111,12 @@ pub enum DocumentKind {
 impl DocumentKind {
     /// 依路徑判斷文件種類。raw/ 原始檔永遠不正規化。
     pub fn for_path(path: &str) -> Self {
-        if path.starts_with("raw/") || path == "progress.json" || path == ".transaction" {
+        // 閱讀本已逐段轉換並計算雜湊，清單中的來源路徑也必須原樣保留。
+        if path.starts_with("raw/")
+            || path == "state/manifest.json"
+            || path == "progress.json"
+            || path == ".transaction"
+        {
             Self::Raw
         } else if path.ends_with(".md") {
             Self::Markdown
@@ -121,8 +124,6 @@ impl DocumentKind {
             Self::Jsonl
         } else if path.ends_with(".json") {
             Self::Json
-        } else if path.starts_with("batches/") || path.starts_with("chapters/") {
-            Self::ReadingText
         } else {
             Self::Raw
         }
@@ -134,7 +135,6 @@ impl DocumentKind {
 pub fn normalize_document(kind: DocumentKind, data: &str) -> String {
     match kind {
         DocumentKind::Markdown => text::normalize(data),
-        DocumentKind::ReadingText => text::clean(data),
         DocumentKind::Raw => data.to_string(),
         DocumentKind::Json => serde_json::from_str::<Value>(data)
             .map(|mut value| {
@@ -171,7 +171,17 @@ fn normalize_value(value: &mut Value) {
     match value {
         Value::String(s) => *s = text::clean(s),
         Value::Array(items) => items.iter_mut().for_each(normalize_value),
-        Value::Object(map) => map.values_mut().for_each(normalize_value),
+        Value::Object(map) => {
+            // 有座標的引文已按完整段落轉換。發布索引與素材包時保留逐字內容。
+            let anchored = ["chapter_id", "start", "end"]
+                .iter()
+                .all(|key| map.get(*key).is_some_and(Value::is_u64));
+            for (key, field) in map {
+                if !anchored || key != "text" {
+                    normalize_value(field);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -227,49 +237,106 @@ pub fn current() -> Result<Progress> {
     load_typed("progress.json")
 }
 
-/// 讀來源檔並核對雜湊，回傳解碼後字元向量。座標以 Unicode scalar 計。
+/// 雜湊與解碼使用同一份位元組。既有書目錄先驗證版本再解碼。
+pub fn read_source(
+    path: &str,
+    encoding: &str,
+    expected: Option<&str>,
+) -> Result<(String, Vec<char>)> {
+    let bytes = std::fs::read(path).with_context(|| format!("讀取來源 {path} 失敗"))?;
+    let sha = digest(&bytes);
+    if let Some(expected) = expected {
+        check(sha == expected, "來源已變更，請核對版本")?;
+    }
+    let decoded = text::decode(&bytes, encoding)?;
+    drop(bytes);
+    Ok((sha, decoded.chars().collect()))
+}
+
 pub fn original(manifest: &Manifest) -> Result<Vec<char>> {
-    let bytes = std::fs::read(&manifest.path)
-        .with_context(|| format!("讀取來源 {} 失敗", manifest.path))?;
-    check(digest(&bytes) == manifest.sha, "來源已變更，請核對版本")?;
-    Ok(text::decode(&bytes, &manifest.encoding)?.chars().collect())
+    Ok(read_source(&manifest.path, &manifest.encoding, Some(&manifest.sha))?.1)
 }
 
 /// 章節正文段落：逐 span 取原文、s2t 轉換並守衛長度。
 /// 回傳 (段落起始座標, 轉換後文字)。
-pub fn body(manifest: &Manifest, chapter: usize) -> Result<Vec<(usize, String)>> {
-    let raw = original(manifest)?;
-    body_from(&raw, manifest, chapter)
-}
-
 pub fn body_from(
     raw: &[char],
     manifest: &Manifest,
     chapter: usize,
 ) -> Result<Vec<(usize, String)>> {
-    let spans = manifest
-        .chapters
-        .get(chapter - 1)
-        .map(|c| c.spans.clone())
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for [a, b] in spans {
-        let (a, b) = (a as usize, b as usize);
-        let segment = text::char_slice(raw, a, b);
-        out.push((a, text::clean_checked(&segment)?));
+    let record = chapter
+        .checked_sub(1)
+        .and_then(|i| manifest.chapters.get(i))
+        .context("章號越界")?;
+    let mut segments = Vec::with_capacity(record.spans.len());
+    let mut prev = record.start;
+    for &[a, b] in &record.spans {
+        check(
+            prev <= a && a < b && b <= record.end && b <= raw.len() as u64,
+            "章節座標錯誤",
+        )?;
+        prev = b;
+        let a = a as usize;
+        let segment = text::char_slice(raw, a, b as usize);
+        segments.push(segment);
     }
-    Ok(out)
+    Ok(record
+        .spans
+        .iter()
+        .zip(text::clean_segments(&segments)?)
+        .map(|(span, body)| (span[0] as usize, body))
+        .collect())
+}
+
+/// 先轉換完整閱讀段落，再依原文座標截取。單獨轉換截斷的詞會失去上下文。
+fn quote_span(raw: &[char], record: &ChapterRecord, a: usize, b: usize) -> Result<String> {
+    check(
+        record.start as usize <= a && a < b && b <= record.end as usize && b <= raw.len(),
+        "引文座標錯誤",
+    )?;
+    let mut result = String::new();
+    let mut cursor = a;
+    for &[start, end] in &record.spans {
+        let (start, end) = (start as usize, end as usize);
+        if end <= a || start >= b {
+            continue;
+        }
+        check(
+            start < end && end <= raw.len() && start.max(a) >= cursor,
+            "章節座標錯誤",
+        )?;
+        if start > cursor {
+            check(
+                cursor != a && raw[cursor..start].iter().all(|c| c.is_whitespace()),
+                "引文跨越排除內容",
+            )?;
+            result.extend(&raw[cursor..start]);
+        }
+        let converted = text::clean_checked(&text::char_slice(raw, start, end))?;
+        let from = a.max(start);
+        cursor = end.min(b);
+        result.extend(converted.chars().skip(from - start).take(cursor - from));
+        if cursor == b {
+            break;
+        }
+    }
+    check(cursor == b, "引文座標錯誤")?;
+    Ok(result)
 }
 
 /// 在章內唯一定位引文，回傳座標與原文片段。
-pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteRecord> {
-    let raw = original(manifest)?;
+pub fn locate(
+    raw: &[char],
+    manifest: &Manifest,
+    chapter: usize,
+    quote: &str,
+) -> Result<QuoteRecord> {
     let mut hay: Vec<char> = Vec::new();
     let mut loc: Vec<Option<(usize, usize)>> = Vec::new();
     let mut prev: Option<usize> = None;
-    for (a, segment) in body_from(&raw, manifest, chapter)? {
+    for (a, segment) in body_from(raw, manifest, chapter)? {
         if let Some(p) = prev
-            && !text::char_slice(&raw, p, a).trim().is_empty()
+            && !text::char_slice(raw, p, a).trim().is_empty()
         {
             hay.push('\0');
             loc.push(None);
@@ -279,7 +346,11 @@ pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteR
         loc.extend(positions.into_iter().map(Some));
         prev = Some(a + segment.chars().count());
     }
-    let key: Vec<char> = text::compact(&text::clean(quote), 0).0.chars().collect();
+    // 先按閱讀版原字查找，找不到才轉換輸入，避免截斷的「皇后」誤變成「後」。
+    let mut key: Vec<char> = text::compact(quote, 0).0.chars().collect();
+    if !key.is_empty() && !hay.windows(key.len()).any(|w| w == key) {
+        key = text::compact(&text::clean(quote), 0).0.chars().collect();
+    }
     let find = |from: usize| -> Option<usize> {
         if key.is_empty() || hay.len() < key.len() {
             return None;
@@ -306,7 +377,7 @@ pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteR
         chapter_id: chapter as u64,
         start: a as u64,
         end: b as u64,
-        text: text::clean(&text::char_slice(&raw, a, b)),
+        text: quote_span(raw, &manifest.chapters[chapter - 1], a, b)?,
         id: None,
         batch: None,
         speaker: None,
@@ -316,17 +387,16 @@ pub fn locate(manifest: &Manifest, chapter: usize, quote: &str) -> Result<QuoteR
     })
 }
 
-pub fn validate_quote(manifest: &Manifest, quote: &QuoteRecord) -> Result<()> {
+pub fn validate_quote(raw: &[char], manifest: &Manifest, quote: &QuoteRecord) -> Result<()> {
     let chapter = quote.chapter_id as usize;
-    let record = manifest.chapters.get(chapter - 1).context("引文座標錯誤")?;
+    let record = chapter
+        .checked_sub(1)
+        .and_then(|i| manifest.chapters.get(i))
+        .context("引文座標錯誤")?;
     let (a, b) = (quote.start as usize, quote.end as usize);
-    let raw = original(manifest)?;
     check(
-        record.start as usize <= a
-            && a < b
-            && b <= record.end as usize
-            && text::clean(&text::char_slice(&raw, a, b)) == text::clean(&quote.text),
-        "引文座標錯誤",
+        quote_span(raw, record, a, b)? == quote.text,
+        "引文座標或閱讀版文字錯誤",
     )
 }
 
@@ -639,6 +709,14 @@ pub struct SummaryPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_preserves_anchored_quotes() {
+        let mut value = serde_json::json!({"quotes":[{"chapter_id":2,"start":8,"end":11,"text":"后回宮","purpose":"说明"}]});
+        normalize_value(&mut value);
+        assert_eq!(value["quotes"][0]["text"], "后回宮");
+        assert_eq!(value["quotes"][0]["purpose"], "說明");
+    }
 
     #[test]
     fn typed_contract_rejects_type_drift() {

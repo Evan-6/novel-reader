@@ -1,11 +1,10 @@
 //! 章節檢索、引文定位、實體查詢與補引文。
 //! range 只讀指定章節範圍，quote 驗證引文座標，entity 查實體索引。
 
+use crate::source;
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
 
 use crate::schema::{
     self, ArcRecord, ChapterRecord, EntityRecord, Manifest, Progress, QuoteRecord,
@@ -15,28 +14,19 @@ use crate::text;
 const ENTITY: &str = "index/entities.jsonl";
 const QUOTES: &str = "index/quotes.jsonl";
 
-fn header() -> &'static Regex {
-    static HEADER: OnceLock<Regex> = OnceLock::new();
-    HEADER.get_or_init(|| {
-        Regex::new(
-            r"^[ \t\u{3000}\u{feff}]*(?:#{1,6}\s*)?第\s*([0-9０-９零〇一二三四五六七八九十百千萬万兩两]+)\s*[章回節节](.*)$",
-        )
-        .expect("章節標題 regex 錯誤")
-    })
-}
-
 fn is_header(line: &str) -> bool {
-    header().is_match(line)
+    source::header_re().is_match(line)
 }
 
 /// 從來源檔切出指定章節範圍的座標表，供 body 與 locate 使用。
 /// chapters 保留第一章到 end 的全部紀錄，範圍外章節 spans 為空。
-pub fn segment(file: &str, start: usize, end: usize, encoding: &str) -> Result<Manifest> {
+fn segment(file: &str, start: usize, end: usize, encoding: &str) -> Result<(Manifest, Vec<char>)> {
     let encoding = text::encoding_name(encoding)?;
-    let bytes = std::fs::read(file).with_context(|| format!("讀取 {file} 失敗"))?;
+    schema::check(start >= 1 && start <= end, "範圍錯誤")?;
+    let (sha, raw) = schema::read_source(file, &encoding, None)?;
     let mut manifest = Manifest {
         path: file.to_string(),
-        sha: schema::digest(&bytes),
+        sha,
         encoding,
         chapters: Vec::new(),
         batches: Vec::new(),
@@ -46,53 +36,39 @@ pub fn segment(file: &str, start: usize, end: usize, encoding: &str) -> Result<M
         story_limit: None,
         extra: BTreeMap::new(),
     };
-    schema::check(start >= 1 && start <= end, "範圍錯誤")?;
-    let raw: String = schema::original(&manifest)?.into_iter().collect();
-    let mut chapters: Vec<ChapterRecord> = Vec::new();
-    let mut offset = 0usize;
-    let mut count = 0usize;
-    for line in raw.split_inclusive('\n') {
-        let line_chars = line.chars().count();
-        let stripped = line.trim().trim_start_matches('\u{feff}').trim();
-        if is_header(stripped) {
-            count += 1;
-            if count > end {
+    for line in source::lines(&raw) {
+        if is_header(&line.text) {
+            if manifest.chapters.len() == end {
                 break;
             }
-            chapters.push(ChapterRecord {
-                start: offset as u64,
-                end: (offset + line_chars) as u64,
-                number: count.to_string(),
-                title: stripped.to_string(),
+            manifest.chapters.push(ChapterRecord {
+                start: line.start as u64,
+                end: line.end as u64,
+                number: (manifest.chapters.len() + 1).to_string(),
+                title: line.text,
                 story: true,
                 spans: Vec::new(),
                 sha: None,
                 extra: BTreeMap::new(),
             });
         }
-        if (start..=end).contains(&count) && !stripped.is_empty() {
-            // stripped 在原行中的字元位置，對齊 Python line.index。
-            let byte_index = line.find(stripped).unwrap_or_default();
-            let char_index = line[..byte_index].chars().count();
-            let a = offset + char_index;
-            let b = a + stripped.chars().count();
-            if let Some(chapter) = chapters.last_mut() {
-                chapter.spans.push([a as u64, b as u64]);
-                chapter.end = (offset + line_chars) as u64;
-            }
+        // 直接檢索保留章標和未經廣告過濾的原文。
+        if manifest.chapters.len() >= start
+            && let Some(chapter) = manifest.chapters.last_mut()
+        {
+            chapter.spans.push(line.span);
+            chapter.end = line.end as u64;
         }
-        offset += line_chars;
     }
-    schema::check(count >= end, "找不到指定章號")?;
-    manifest.chapters = chapters;
-    Ok(manifest)
+    schema::check(manifest.chapters.len() >= end, "找不到指定章號")?;
+    Ok((manifest, raw))
 }
 
 pub fn range(file: &str, start: usize, end: usize, encoding: &str) -> Result<()> {
-    let manifest = segment(file, start, end, encoding)?;
+    let (manifest, raw) = segment(file, start, end, encoding)?;
     for chapter in start..=end {
         println!("Ch. {chapter}");
-        for (_, body) in schema::body(&manifest, chapter)? {
+        for (_, body) in schema::body_from(&raw, &manifest, chapter)? {
             println!("{body}");
         }
     }
@@ -100,9 +76,9 @@ pub fn range(file: &str, start: usize, end: usize, encoding: &str) -> Result<()>
 }
 
 pub fn quote(file: &str, chapter: usize, text: &str, encoding: &str) -> Result<()> {
-    let manifest = segment(file, chapter, chapter, encoding)?;
-    let located = schema::locate(&manifest, chapter, text)?;
-    schema::validate_quote(&manifest, &located)?;
+    let (manifest, raw) = segment(file, chapter, chapter, encoding)?;
+    let located = schema::locate(&raw, &manifest, chapter, text)?;
+    schema::validate_quote(&raw, &manifest, &located)?;
     print!("{}", schema::dump_typed(&located));
     Ok(())
 }
@@ -307,6 +283,7 @@ pub fn supplement(index: usize) -> Result<()> {
         .into_iter()
         .collect();
     let mut out: Vec<QuoteRecord> = Vec::new();
+    let raw = schema::original(&manifest)?;
     for record in &extra {
         let object = record.as_object().cloned().unwrap_or_default();
         let keys: HashSet<&str> = object.keys().map(String::as_str).collect();
@@ -325,11 +302,12 @@ pub fn supplement(index: usize) -> Result<()> {
             "超出本篇",
         )?;
         let mut located = schema::locate(
+            &raw,
             &manifest,
             chapter as usize,
             record["text"].as_str().unwrap_or_default(),
         )?;
-        schema::validate_quote(&manifest, &located)?;
+        schema::validate_quote(&raw, &manifest, &located)?;
         let batch = manifest
             .batches
             .iter()

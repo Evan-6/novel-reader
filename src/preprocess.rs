@@ -11,25 +11,14 @@ use std::sync::OnceLock;
 
 use crate::schema::{
     BatchRecord, BatchStatus, ChapterRecord, Manifest, Progress, body_from, check, current, digest,
-    dump, dump_typed, load_manifest, load_typed, original, read, write_document,
+    dump, dump_typed, load_manifest, load_typed, read, write_document,
 };
-use crate::text::{char_slice, clean, encoding_name};
+use crate::source::{self, header_re, py_strip};
+use crate::text::{clean, encoding_name};
 
 /// 匯入寫入統一走程式正規化，閱讀本只做 s2tw 不動標點與座標。
 fn write(path: &str, data: &str) -> Result<()> {
     write_document(path, data).map(|_| ())
-}
-
-/// 章標正則。regex crate 不支援 lookahead，此處本來就不需要。
-/// Python 版 \s 含 \x1c 至 \x1f，Rust 版 \s 不含，故顯式補上。
-fn header_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"\A[ \t　\ufeff]*(?:#{1,6}[\s\x1c-\x1f]*)?第[\s\x1c-\x1f]*([0-9０-９零〇一二三四五六七八九十百千萬万兩两]+)[\s\x1c-\x1f]*[章回節节](.*)\z",
-        )
-        .expect("HEADER 正則應可編譯")
-    })
 }
 
 /// PS 行正則，對齊 Python 版 re.match 的 (?i)^p\.?\s*s\.?\s*[:：]。
@@ -176,80 +165,6 @@ pub fn groups(lengths: &[usize]) -> Vec<(usize, usize)> {
     }
     result.reverse();
     result
-}
-
-/// Python str.isspace 的字元集合。Rust is_whitespace 不含 \x1c 至 \x1f。
-fn is_py_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
-}
-
-/// 對齊 Python 版 line.strip().lstrip("\ufeff").strip()。
-/// 回傳保留區間在 line 內的起訖索引。
-fn strip_range(line: &[char]) -> (usize, usize) {
-    let mut l = 0;
-    let mut r = line.len();
-    while l < r && is_py_space(line[l]) {
-        l += 1;
-    }
-    while r > l && is_py_space(line[r - 1]) {
-        r -= 1;
-    }
-    while l < r && line[l] == '\u{feff}' {
-        l += 1;
-    }
-    while l < r && is_py_space(line[l]) {
-        l += 1;
-    }
-    while r > l && is_py_space(line[r - 1]) {
-        r -= 1;
-    }
-    (l, r)
-}
-
-/// 對齊 Python str.strip()。
-fn py_strip(s: &str) -> &str {
-    s.trim_matches(is_py_space)
-}
-
-/// 對齊 Python splitlines(keepends=True) 的行邊界集合。
-/// 回傳每行在 raw 內的起訖座標，含行尾符號。
-fn split_lines(raw: &[char]) -> Vec<(usize, usize)> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < raw.len() {
-        let c = raw[i];
-        if c == '\r' {
-            let end = if i + 1 < raw.len() && raw[i + 1] == '\n' {
-                i + 2
-            } else {
-                i + 1
-            };
-            lines.push((start, end));
-            i = end;
-            start = end;
-        } else if matches!(
-            c,
-            '\n' | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        ) {
-            lines.push((start, i + 1));
-            i += 1;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < raw.len() {
-        lines.push((start, raw.len()));
-    }
-    lines
 }
 
 /// 詞彙層級的路徑正規化，處理 . 與 ..。
@@ -589,7 +504,7 @@ pub fn prepare(
         .iter()
         .map(|x| Regex::new(x))
         .collect::<std::result::Result<_, _>>()?;
-    let sha = digest(&std::fs::read(&path)?);
+    let (sha, raw) = crate::schema::read_source(&path, &enc, None)?;
     let mut m = Manifest {
         path,
         sha,
@@ -602,7 +517,6 @@ pub fn prepare(
         story_limit: story_limit.map(|value| value as u64),
         extra: Default::default(),
     };
-    let raw = original(&m)?;
     let mut log: Vec<String> = Vec::new();
     let mut duplicates: Vec<Value> = Vec::new();
     let mut gaps: Vec<Value> = Vec::new();
@@ -610,13 +524,13 @@ pub fn prepare(
     let mut seen: HashSet<i64> = HashSet::new();
     let mut story_count = 0usize;
     let mut ad_re: Option<Regex> = None;
-    for (start, offset) in split_lines(&raw) {
-        let line = &raw[start..offset];
-        let (l, r) = strip_range(line);
-        if l >= r {
-            continue;
-        }
-        let s = char_slice(line, l, r);
+    for source::Line {
+        start,
+        end: offset,
+        span,
+        text: s,
+    } in source::lines(&raw)
+    {
         if let Some(cap) = header_re().captures(&s) {
             // Python 版以真值判斷上限，0 視為未啟用。
             if limit.is_some_and(|limit| limit != 0 && m.chapters.len() >= limit) {
@@ -681,12 +595,7 @@ pub fn prepare(
                 log.push(format!("{chapter_no} PS/廣告 @{start}"));
                 continue;
             }
-            let a = start + l;
-            m.chapters
-                .last_mut()
-                .expect("章節非空")
-                .spans
-                .push([a as u64, (a + (r - l)) as u64]);
+            m.chapters.last_mut().expect("章節非空").spans.push(span);
         }
     }
     let cs_len = m.chapters.len();
@@ -773,6 +682,15 @@ pub fn prepare(
         let text = render(&raw, &m, n)?;
         m.chapters[n - 1].sha = Some(digest(text.as_bytes()));
         sizes.push(text.chars().count());
+        if let Some(previous) = &old {
+            check(
+                previous
+                    .chapters
+                    .get(n - 1)
+                    .is_some_and(|c| c.sha == m.chapters[n - 1].sha),
+                format!("Ch. {n} 閱讀版與原匯入版本不同，請使用獨立書目錄"),
+            )?;
+        }
         write(&format!("chapters/ch_{n:04}.txt"), &text)?;
     }
     let mut exceptions: Vec<Value> = Vec::new();
@@ -877,7 +795,7 @@ mod tests {
             encoding: String::new(),
             chapters: vec![ChapterRecord {
                 start: 0,
-                end: 0,
+                end: spans.last().map_or(0, |span| span[1]),
                 number: "1".to_string(),
                 title: title.to_string(),
                 story: true,
@@ -913,5 +831,16 @@ mod tests {
         let raw: Vec<char> = text.chars().collect();
         let m = manifest_with("", vec![[0, 2], [2, 5], [5, 7]]);
         assert_eq!(render(&raw, &m, 1).unwrap(), "### 第1章\n正文\n---\n後文\n");
+    }
+
+    #[test]
+    fn invalid_coordinates_return_errors() {
+        let raw = ['甲', '乙'];
+        let m = manifest_with("", vec![[0, 2]]);
+        assert!(body_from(&raw, &m, 0).is_err());
+        assert!(body_from(&raw, &m, 2).is_err());
+        for spans in [vec![[0, 3]], vec![[1, 0]], vec![[0, 2], [1, 2]]] {
+            assert!(body_from(&raw, &manifest_with("", spans), 1).is_err());
+        }
     }
 }

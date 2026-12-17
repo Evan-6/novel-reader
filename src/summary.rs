@@ -10,6 +10,11 @@ use std::sync::OnceLock;
 use crate::schema::{self, BatchStatus, EntityRecord, SummaryPlan, SummarySegment};
 use crate::text;
 
+mod evidence;
+use evidence::Evidence;
+#[cfg(test)]
+use evidence::material_sentences;
+
 pub const PLAN: &str = "staging/summary_plan.json";
 pub const SUMMARY: &str = "accepted/summary.md";
 
@@ -43,7 +48,11 @@ fn segment_story(story: &[(u64, u64)], hanzi_per_segment: u64) -> Vec<Vec<(u64, 
     let mut current: Vec<(u64, u64)> = Vec::new();
     let mut current_hanzi: u64 = 0;
     for &(chapter, hanzi) in story {
-        if current_hanzi * 2 >= hanzi_per_segment && current_hanzi + hanzi > hanzi_per_segment {
+        if !current.is_empty()
+            && (hanzi > hanzi_per_segment
+                || (current_hanzi * 2 >= hanzi_per_segment
+                    && current_hanzi + hanzi > hanzi_per_segment))
+        {
             segments.push(std::mem::take(&mut current));
             current_hanzi = 0;
         }
@@ -86,7 +95,7 @@ pub fn plan(
     let verified: Vec<_> = manifest
         .batches
         .iter()
-        .filter(|batch| progress.l1_status(batch.id) == Some(BatchStatus::Verified))
+        .take_while(|batch| progress.l1_status(batch.id) == Some(BatchStatus::Verified))
         .collect();
     let mut covered: HashSet<u64> = HashSet::new();
     for batch in &verified {
@@ -100,14 +109,16 @@ pub fn plan(
         .enumerate()
         .filter(|(index, chapter)| chapter.story && covered.contains(&(*index as u64 + 1)))
         .map(|(index, chapter)| {
-            let hanzi: usize = chapter
-                .spans
-                .iter()
-                .map(|[a, b]| text::hanzi_count_chars(&raw[*a as usize..*b as usize]))
-                .sum();
-            (index as u64 + 1, hanzi as u64)
+            let mut hanzi = 0;
+            for &[a, b] in &chapter.spans {
+                let span = raw
+                    .get(a as usize..b as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Ch. {} 原文座標越界", index + 1))?;
+                hanzi += text::hanzi_count_chars(span);
+            }
+            Ok((index as u64 + 1, hanzi as u64))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     schema::check(!story.is_empty(), "尚無已驗收正文章節，先完成至少一批 L1")?;
 
     let mut segments: Vec<SummarySegment> = Vec::new();
@@ -116,7 +127,8 @@ pub fn plan(
         // 目標字數按段內原文漢字比例，尾段不足預算時比例縮小，
         // 長章段超過預算時比例放大，壓縮密度一致。
         let target =
-            py_round(words_per_segment as f64 * source_hanzi as f64 / hanzi_per_segment as f64);
+            py_round(words_per_segment as f64 * source_hanzi as f64 / hanzi_per_segment as f64)
+                .max(1);
         let start = part[0].0;
         let end = part[part.len() - 1].0;
         let segment_batches: Vec<u64> = verified
@@ -133,7 +145,7 @@ pub fn plan(
             target_words: target,
             // 非對稱容差：下限放寬到目標 65%，慢節奏段落不逼複讀灌水，
             // 上限仍嚴卡防膨脹。
-            min_words: py_round(target as f64 * (1.0 - tolerance).min(0.65)),
+            min_words: py_round(target as f64 * 0.65),
             max_words: py_round(target as f64 * (1.0 + tolerance)),
             batches: segment_batches,
             rewrite: needs_rewrite(start, end, tail),
@@ -302,13 +314,10 @@ fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
 fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     let mut found = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let sentences: Vec<&str> = segment
-            .body
-            .split(['。', '！', '？', '\n'])
-            .map(str::trim)
-            .filter(|s| text::hanzi_count(s) >= 8)
-            .collect();
-        for pair in sentences.windows(2) {
+        for pair in sentences(&segment.body).0.windows(2) {
+            if pair.iter().any(|s| text::hanzi_count(s) < 8) {
+                continue;
+            }
             let grams = |s: &str| -> HashSet<(char, char)> {
                 let chars: Vec<char> = s
                     .chars()
@@ -354,7 +363,7 @@ fn intra_sentence_echo_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     };
     let mut found = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        for sentence in segment.body.split(['。', '！', '？', '\n']) {
+        for sentence in sentences(&segment.body).0 {
             let clauses: Vec<String> = sentence
                 .split(['，', '、', '；', '：'])
                 .map(normalize)
@@ -435,21 +444,6 @@ struct NameGroup {
     variants: Vec<String>,
 }
 
-/// 切片全文，選定寫法與術語變體都以素材出現次數計。
-fn load_slices() -> String {
-    let mut slices = String::new();
-    if let Ok(entries) = std::fs::read_dir("accepted/L1_slices") {
-        let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                slices.push_str(&text);
-            }
-        }
-    }
-    slices
-}
-
 /// 日式漢字姓名不加歐美音譯中點。判定只用 index 內部證據，
 /// 不硬編碼姓氏。canonical 本來無中點的人物名，摘要若在二字
 /// 姓氏後插入中點，統一回 canonical。canonical 帶中點但同二字
@@ -503,17 +497,7 @@ fn dotless_name_groups(records: &[(String, String, String)]) -> Vec<NameGroup> {
 /// 從 index 最新紀錄收集實體名稱與別名，依字形相近分組。
 /// 選定寫法以 L1 切片出現次數最高者為準，切片是摘要素材，
 /// 寫法以素材多數為準，不硬編碼任何人名。
-fn name_groups() -> Vec<NameGroup> {
-    let Ok(content) = schema::read("index/entities.jsonl") else {
-        return Vec::new();
-    };
-    let mut latest: BTreeMap<String, EntityRecord> = BTreeMap::new();
-    for line in content.lines().filter(|line| !line.trim().is_empty()) {
-        if let Ok(record) = serde_json::from_str::<EntityRecord>(line) {
-            latest.insert(record.id.clone(), record);
-        }
-    }
-    let slices = load_slices();
+fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameGroup> {
     let dotless_records: Vec<(String, String, String)> = latest
         .values()
         .map(|record| {
@@ -724,9 +708,10 @@ fn term_groups(content: &str, slices: &str) -> Vec<NameGroup> {
 }
 
 /// 摘要專名統一的全部變體組，實體譯名加術語異體。
-fn groups_for(content: &str) -> Vec<NameGroup> {
-    let mut groups = name_groups();
-    groups.extend(term_groups(content, &load_slices()));
+fn groups_for(content: &str, evidence: &Evidence, segment: &SummarySegment) -> Vec<NameGroup> {
+    let slices = evidence.text(segment);
+    let mut groups = name_groups(evidence.visible(segment.end), &slices);
+    groups.extend(term_groups(content, &slices));
     groups
 }
 
@@ -916,38 +901,20 @@ fn split_paragraph(paragraph: &str) -> Vec<String> {
     if text::hanzi_count(paragraph) <= 260 || paragraph.starts_with('#') {
         return vec![paragraph.to_string()];
     }
-    // 句界位置，句號等標點之後。
-    let chars: Vec<char> = paragraph.chars().collect();
-    let bounds: Vec<usize> = chars
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| "。！？".contains(**c))
-        .map(|(i, _)| i + 1)
-        .filter(|&i| i < chars.len())
-        .collect();
-    if bounds.len() < 3 {
+    let (units, error) = sentences(paragraph);
+    if units.len() < 4 || error.is_some() {
         return vec![paragraph.to_string()];
     }
-    let total = text::hanzi_count(paragraph);
-    let mut hanzi_so_far = 0usize;
-    let mut best = bounds[0];
-    let mut best_diff = usize::MAX;
-    let mut bound_iter = bounds.iter().peekable();
-    for (i, c) in chars.iter().enumerate() {
-        if text::hanzi_count(&c.to_string()) > 0 {
-            hanzi_so_far += 1;
-        }
-        if bound_iter.peek() == Some(&&(i + 1)) {
-            bound_iter.next();
-            let diff = (total / 2).abs_diff(hanzi_so_far);
-            if diff < best_diff {
-                best_diff = diff;
-                best = i + 1;
-            }
-        }
-    }
-    let first: String = chars[..best].iter().collect();
-    let second: String = chars[best..].iter().collect();
+    let mut count = 0;
+    let half = text::hanzi_count(paragraph) / 2;
+    let best = (1..units.len())
+        .min_by_key(|&i| {
+            count += text::hanzi_count(units[i - 1]);
+            count.abs_diff(half)
+        })
+        .unwrap();
+    let first = units[..best].concat();
+    let second = units[best..].concat();
     let mut parts = split_paragraph(first.trim());
     parts.extend(split_paragraph(second.trim()));
     parts
@@ -968,11 +935,11 @@ fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
         .filter(|paragraph| !paragraph.is_empty() && !paragraph.starts_with('#'))
         .enumerate()
         .filter_map(|(index, paragraph)| {
-            let trimmed = paragraph.trim_end_matches(['」', '』', '）', ')', '】', '》']);
+            let trimmed = paragraph.trim_end_matches(['」', '』', '）', ')', '】', '》', '”', '’']);
             let complete = trimmed
                 .chars()
                 .last()
-                .is_some_and(|c| "。！？…".contains(c));
+                .is_some_and(|c| "。！？!?…".contains(c));
             (!complete).then(|| IncompleteSentence {
                 paragraph: index + 1,
                 tail: paragraph
@@ -988,12 +955,6 @@ fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
         .collect()
 }
 
-/// 句法異常，插句與無主語殘句的通用標記偵測。
-/// 修訂時局部插補會留下三型異常。句首把字句只剩當作或作為的
-/// 名詞謂語而無主語，句首心理或意志動詞的短單子句無主語，
-/// 短主語加卻的轉折句與前句零詞彙重疊。門檻以單子句短句為限，
-/// 承前省略主語的長句與逗號子句鏈是正常敘述，不誤殺。
-/// 前兩型判不合格，轉折型只警告逐組確認。
 struct SyntaxIssue {
     where_: String,
     sentence: String,
@@ -1001,278 +962,86 @@ struct SyntaxIssue {
     error: bool,
 }
 
-fn split_sentences(body: &str) -> Vec<String> {
-    let mut sentences = Vec::new();
-    let mut current = String::new();
-    for c in body.chars() {
-        current.push(c);
-        if "。！？".contains(c) {
-            sentences.push(current.trim().to_string());
-            current = String::new();
+/// 段落分行、相鄰句與回音檢查共用句界。引號內部不切開。
+fn sentences(body: &str) -> (Vec<&str>, Option<&'static str>) {
+    let mut result = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = 0;
+    let mut terminal = false;
+    let mut error = None;
+    let mut prev = None;
+    for (i, c) in body.char_indices() {
+        if c.is_whitespace() {
+            continue;
         }
+        let stop = "。！？!?…".contains(c);
+        let closing = "」』）)】》”’".contains(c);
+        if terminal && stack.is_empty() && !stop && !closing {
+            result.push(&body[start..i]);
+            start = i;
+        }
+        if closing {
+            if stack.pop() != Some(c) {
+                error = Some("引號或括號未配對");
+            }
+        } else {
+            if let Some(pos) = "「『（(【《“‘".chars().position(|x| x == c) {
+                stack.push("」』）)】》”’".chars().nth(pos).unwrap());
+            }
+            if prev.is_some_and(|p| "，、；：".contains(p)) && (stop || "，、；：".contains(c))
+            {
+                error = Some("分隔標點之間缺少內容");
+            }
+            terminal = stop;
+        }
+        prev = Some(c);
     }
-    if !current.trim().is_empty() {
-        sentences.push(current.trim().to_string());
+    if !stack.is_empty() {
+        error = Some("引號或括號未閉合");
     }
-    sentences
+    if !body[start..].trim().is_empty() {
+        result.push(&body[start..]);
+    }
+    (result, error)
 }
 
 fn syntax_issues(segments: &[ParsedSegment]) -> Vec<SyntaxIssue> {
-    const MENTAL_VERBS: &[&str] = &[
-        "後悔",
-        "懊悔",
-        "決意",
-        "決定",
-        "打算",
-        "企圖",
-        "試圖",
-        "想要",
-        "希望",
-        "知道",
-        "發現",
-        "看見",
-        "聽見",
-        "想起",
-        "意識到",
-        "明白",
-        "拒絕",
-        "答應",
-        "同意",
-        "選擇",
-        "寧可",
-        "寧願",
-    ];
     let mut issues = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let where_ = format!("段 {} Ch. {}-{}", index + 1, segment.start, segment.end);
-        for paragraph in segment.body.split("\n\n") {
-            let sentences = split_sentences(paragraph);
-            for (i, sentence) in sentences.iter().enumerate() {
-                let hanzi = text::hanzi_count(sentence);
-                // 引文與對白的祈使或省略不算敘述殘句。
-                if sentence.contains('「') || sentence.contains('『') {
-                    continue;
-                }
-                let single_clause = !sentence.contains('，');
-                // 句首把或將加當作、作為、視為、當成，無主語且無事件
-                // 動詞，是前句計畫被句號切開的殘句。有主語或帶逗號
-                // 子句鏈的把字句是正常敘述。
-                if single_clause
-                    && hanzi <= 24
-                    && (sentence.starts_with('把') || sentence.starts_with('將'))
-                    && ["當作", "作為", "視為", "當成"]
-                        .iter()
-                        .any(|marker| sentence.contains(marker))
-                    && !["將來", "將近", "將軍", "將領", "把手", "把柄"]
-                        .iter()
-                        .any(|word| sentence.starts_with(word))
+        for (p, paragraph) in segment.body.split("\n\n").enumerate() {
+            let where_ = format!(
+                "段 {} Ch. {}-{} 段落 {}",
+                index + 1,
+                segment.start,
+                segment.end,
+                p + 1
+            );
+            let (units, error) = sentences(paragraph);
+            if let Some(reason) = error {
+                issues.push(SyntaxIssue {
+                    where_: where_.clone(),
+                    sentence: paragraph.to_string(),
+                    reason,
+                    error: true,
+                });
+            }
+            // 前後句有共同事件詞，中間句完全脫離時提示審核，不推斷主語。
+            for w in units.windows(3) {
+                if bigram_dice(w[0], w[2]) >= 0.18
+                    && bigram_dice(w[0], w[1]) == 0.0
+                    && bigram_dice(w[1], w[2]) == 0.0
                 {
                     issues.push(SyntaxIssue {
                         where_: where_.clone(),
-                        sentence: sentence.clone(),
-                        reason: "句首把字句無主語，疑逗號子句被完整句切開",
-                        error: true,
+                        sentence: w[1].to_string(),
+                        reason: "前後句有共同用語，中句缺乏銜接，請核對事件順序",
+                        error: false,
                     });
-                    continue;
-                }
-                // 句首心理或意志動詞短單子句無主語，疑局部插補。
-                // 希望是這類名詞化開頭與帶逗號的承前省略不算。
-                if single_clause
-                    && hanzi <= 18
-                    && let Some(verb) = MENTAL_VERBS
-                        .iter()
-                        .find(|verb| sentence.starts_with(**verb))
-                {
-                    let rest = &sentence[verb.len()..];
-                    if !rest.starts_with('是') && !rest.starts_with('的') {
-                        issues.push(SyntaxIssue {
-                            where_: where_.clone(),
-                            sentence: sentence.clone(),
-                            reason: "句首動詞無主語殘句，疑局部插補",
-                            error: true,
-                        });
-                        continue;
-                    }
-                }
-                // 短主語加卻的轉折句與前句零詞彙重疊，轉折無對照
-                // 前文，疑他段句子被插進本段。只警告逐組確認。
-                if single_clause
-                    && hanzi <= 22
-                    && i > 0
-                    && let Some(pos) = sentence.find('卻')
-                {
-                    let subject = &sentence[..pos];
-                    let subject_hanzi = text::hanzi_count(subject);
-                    if (1..=4).contains(&subject_hanzi)
-                        && bigram_dice(&sentences[i - 1], sentence) == 0.0
-                        && !sentences[i - 1].contains(subject)
-                    {
-                        issues.push(SyntaxIssue {
-                            where_: where_.clone(),
-                            sentence: sentence.clone(),
-                            reason: "轉折句與前句無詞彙重疊，疑插句",
-                            error: false,
-                        });
-                    }
                 }
             }
         }
     }
     issues
-}
-
-/// 切片素材句，章號起訖與文字。只取表層骨架 FACT、關鍵引證與
-/// 退場去向，母題、鏡像、回扣與疑點是推論或跨章資訊，不進
-/// 摘要素材，避免推論搬運與後文揭露倒灌。
-struct MaterialSentence {
-    start: u64,
-    end: u64,
-    text: String,
-}
-
-fn chapter_tag(text: &str) -> Option<(u64, u64)> {
-    // 尾標（Ch. 41）或（Ch. 41-43），引證（Ch. 41｜。
-    let pos = text.find("Ch.")?;
-    let rest = text[pos + 3..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let start: u64 = digits.parse().ok()?;
-    let tail = &rest[digits.len()..];
-    if let Some(range) = tail.strip_prefix('-') {
-        let end_digits: String = range
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(end) = end_digits.parse() {
-            return Some((start, end));
-        }
-    }
-    Some((start, start))
-}
-
-fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
-    let mut out = Vec::new();
-    for line in slice.lines() {
-        let line = line.trim();
-        if line.contains("[FACT]") {
-            // 骨架句有尾標與句首章號兩種格式，逐句判定章號，
-            // 無標記者沿用同批前一句章號。
-            let mut current: Option<(u64, u64)> = None;
-            for chunk in line.split("[FACT]") {
-                for sentence in chunk.split('。') {
-                    let sentence = sentence.trim().trim_start_matches("- **表層劇情骨架**：");
-                    if sentence.is_empty() {
-                        continue;
-                    }
-                    if let Some(tag) = chapter_tag(sentence) {
-                        current = Some(tag);
-                    }
-                    let Some((start, end)) = current else {
-                        continue;
-                    };
-                    let cleaned = sentence
-                        .replace(&format!("（Ch. {start}-{end}）"), "")
-                        .replace(&format!("（Ch. {start}）"), "")
-                        .replace(&format!("（Ch.{start}-{end}）"), "")
-                        .replace(&format!("（Ch.{start}）"), "")
-                        .trim()
-                        .to_string();
-                    let cleaned = cleaned
-                        .strip_prefix(&format!("Ch. {start}"))
-                        .unwrap_or(&cleaned)
-                        .trim()
-                        .to_string();
-                    if text::hanzi_count(&cleaned) >= 4 {
-                        out.push(MaterialSentence {
-                            start,
-                            end,
-                            text: format!("{cleaned}。"),
-                        });
-                    }
-                }
-            }
-        } else if ((line.contains("（Ch.") && line.contains('｜'))
-            || (line.starts_with("- E") && line.contains("Ch.")))
-            && let Some((start, end)) = chapter_tag(line)
-        {
-            out.push(MaterialSentence {
-                start,
-                end,
-                text: line.trim_start_matches("- ").to_string(),
-            });
-        }
-    }
-    out
-}
-
-/// 該段素材文字，只含段章號範圍內的骨架、引證與退場句。
-/// 批次切片涵蓋後續章節時，範圍外句子不進素材。
-fn segment_material_text(segment: &SummarySegment) -> String {
-    let mut parts = Vec::new();
-    for batch in &segment.batches {
-        let path = format!("accepted/L1_slices/L1_batch_{batch:03}.md");
-        if let Ok(slice) = schema::read(&path) {
-            for sentence in material_sentences(&slice) {
-                if sentence.start <= segment.end && sentence.end >= segment.start {
-                    parts.push(sentence.text);
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-/// 實體紀錄全表，依 ID 分組保留全部紀錄供時序判定。
-fn entity_records() -> BTreeMap<String, Vec<EntityRecord>> {
-    let mut by_id: BTreeMap<String, Vec<EntityRecord>> = BTreeMap::new();
-    if let Ok(content) = schema::read("index/entities.jsonl") {
-        for line in content.lines().filter(|line| !line.trim().is_empty()) {
-            if let Ok(record) = serde_json::from_str::<EntityRecord>(line) {
-                by_id.entry(record.id.clone()).or_default().push(record);
-            }
-        }
-    }
-    by_id
-}
-
-/// 跨章洩漏警告，實體名稱在首次 valid_from 之前出現在摘要，
-/// 且該段素材文字沒有這個名稱。當段素材已提名的先提名後登記
-/// 實體不警告，其餘逐組確認是當章提名未明還是後文倒灌。
-fn leakage_warnings(segments: &[ParsedSegment], plan_segments: &[SummarySegment]) -> Vec<String> {
-    let by_id = entity_records();
-    let mut warnings = Vec::new();
-    for (index, (segment, plan)) in segments.iter().zip(plan_segments.iter()).enumerate() {
-        let material = segment_material_text(plan);
-        for (id, records) in &by_id {
-            let first = records
-                .iter()
-                .map(|record| record.effective_valid_from())
-                .min()
-                .unwrap_or_default();
-            if first <= segment.end {
-                continue;
-            }
-            let mut names: Vec<String> = Vec::new();
-            for record in records {
-                for name in std::iter::once(&record.name).chain(record.aliases.iter()) {
-                    if name.chars().count() >= 2 && !names.contains(name) {
-                        names.push(name.clone());
-                    }
-                }
-            }
-            for name in names {
-                if segment.body.contains(&name) && !material.contains(&name) {
-                    warnings.push(format!(
-                        "跨章洩漏警告 段 {} Ch. {}-{} 出現實體 {id}「{name}」，首次 valid_from 為 Ch. {first}，且該段素材未提名，逐組確認是當章提名未明或改寫為未明",
-                        index + 1,
-                        segment.start,
-                        segment.end
-                    ));
-                }
-            }
-        }
-    }
-    warnings
 }
 
 /// 實體備註中的未來實體名稱遮蔽。備註寫於當章卻提及尚未有效
@@ -1293,9 +1062,9 @@ fn redact_future_names(note: &str, future_names: &[String], material_text: &str)
 /// 引證、退場與該時點有效且與素材相關的實體。
 pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
-    let by_id = entity_records();
+    let evidence = Evidence::load(&data)?;
     for segment in &data.segments {
-        let text = segment_material_text(segment);
+        let text = evidence.text(segment);
         let mut pack = format!(
             "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，範圍 {}-{} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n\n## 該時點有效實體\n\n",
             segment.segment,
@@ -1306,34 +1075,12 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
             segment.max_words,
             text
         );
-        // 首次有效章號晚於段末的實體名稱，備註中出現時遮蔽。
-        let mut future_names: Vec<String> = Vec::new();
-        for records in by_id.values() {
-            let first = records
-                .iter()
-                .map(|record| record.effective_valid_from())
-                .min()
-                .unwrap_or_default();
-            if first > segment.end {
-                for record in records {
-                    for name in std::iter::once(&record.name).chain(record.aliases.iter()) {
-                        if name.chars().count() >= 2 && !future_names.contains(name) {
-                            future_names.push(name.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let mut future_names: Vec<String> = evidence
+            .future(segment.end)
+            .map(|(name, _)| name.clone())
+            .collect();
         future_names.sort_by_key(|name| std::cmp::Reverse(name.chars().count()));
-        for (id, records) in &by_id {
-            // 該時點有效紀錄取 valid_from 不晚於段末的最後一筆，
-            // 後續紀錄的名稱、別名與備註不進素材包。
-            let Some(record) = records
-                .iter()
-                .rfind(|record| record.effective_valid_from() <= segment.end)
-            else {
-                continue;
-            };
+        for (id, record) in evidence.visible(segment.end) {
             let relevant = std::iter::once(&record.name)
                 .chain(record.aliases.iter())
                 .any(|name| name.chars().count() >= 2 && text.contains(name.as_str()))
@@ -1366,7 +1113,19 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
 pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?;
+    let evidence = Evidence::load(&data)?;
+    validate(&data, &content, &evidence)
+}
+
+fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i32> {
+    let content = content.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
+    schema::check(
+        heading()
+            .find(&content)
+            .is_some_and(|h| content[..h.start()].trim().is_empty()),
+        "首段標題之前有未歸屬內容或缺少標題",
+    )?;
     let segments = &data.segments;
     let mut ok = parsed.len() == segments.len();
     if !ok {
@@ -1380,7 +1139,9 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
         let words = text::hanzi_count(&got.body);
         let min_words = segment.min_words;
         let max_words = segment.max_words;
-        let good = got.start == segment.start
+        let good = !got.body.is_empty()
+            && !got.body.lines().any(|l| l.trim_start().starts_with('#'))
+            && got.start == segment.start
             && got.end == segment.end
             && (min_words..=max_words).contains(&(words as i64));
         ok = ok && good;
@@ -1446,8 +1207,7 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             );
         }
     }
-    // 句法異常是插句的確定性 gate，無主語殘句不合格，
-    // 轉折無對照前文只警告逐組確認。
+    // 結構錯誤阻擋發布，語意連貫性只提示審核。
     let mut syntax_warnings = 0usize;
     for issue in syntax_issues(&parsed) {
         if issue.error {
@@ -1464,14 +1224,37 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             );
         }
     }
-    // 跨章洩漏只警告，實體首次有效章號晚於本段且素材未提名者
-    // 逐組確認，當章提名未明可保留，後文倒灌要改寫為未明。
-    let leakage = leakage_warnings(&parsed, segments);
+    let mut leakage = Vec::new();
+    let mut hits = Vec::new();
+    for (got, segment) in parsed.iter().zip(segments) {
+        let material = evidence.text(segment);
+        for (name, first) in evidence.future(segment.end) {
+            if got.body.contains(name) && !material.contains(name) {
+                leakage.push(format!(
+                    "跨章洩漏警告 段 {}「{name}」首次可見於 Ch. {first}，請核對當段證據",
+                    segment.segment
+                ));
+            }
+        }
+        let converted = text::clean(&got.body);
+        let groups = groups_for(&converted, evidence, segment);
+        hits.extend(name_variant_hits(&got.body, &groups));
+        if converted != got.body {
+            let (expected, _) = unify_names(&converted, &groups);
+            let diff = text::conversion_diff(&got.body, &expected);
+            if !diff.is_empty() {
+                ok = false;
+                println!(
+                    "段 {} 轉換殘留 {}，跑 summary check --fix 自動修正",
+                    segment.segment,
+                    diff.join("、")
+                );
+            }
+        }
+    }
     for warning in &leakage {
         println!("{warning}");
     }
-    let groups = groups_for(&content);
-    let hits = name_variant_hits(&content, &groups);
     for (id, chosen, forms) in &hits {
         ok = false;
         let listed: Vec<String> = forms
@@ -1481,14 +1264,6 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
         println!(
             "專名不統一 {id} {}，應統一為 {chosen}，跑 summary assemble 或 check --fix 自動統一",
             listed.join("、")
-        );
-    }
-    let residues = text::conversion_residues(&content);
-    if !residues.is_empty() {
-        ok = false;
-        println!(
-            "轉換殘留 {}，跑 summary assemble 或 check --fix 自動修正",
-            residues.join("、")
         );
     }
     if dup_warnings > 0 || dup_errors > 0 || !adjacent.is_empty() || !intra_echo.is_empty() {
@@ -1520,11 +1295,24 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
 /// 子代理只寫分段內容，不手拼整份摘要。分段檔可含或不含標題行。
 pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
-    let mut parts: Vec<String> = Vec::new();
+    let mut bodies = Vec::new();
     for segment in &data.segments {
         let path = format!("{segments_dir}/segment_{:03}.md", segment.segment);
-        let raw = schema::read(&path)?;
-        let body = strip_segment_heading(&raw);
+        bodies.push(strip_segment_heading(&schema::read(&path)?));
+    }
+    publish_summary(&data, bodies, out)
+}
+
+/// 組裝和修復走相同的分段正規化、證據檢查與寫入流程。
+fn publish_summary(data: &SummaryPlan, bodies: Vec<String>, path: &str) -> Result<i32> {
+    let evidence = Evidence::load(data)?;
+    let mut parts = Vec::new();
+    for (segment, body) in data.segments.iter().zip(bodies) {
+        let normalized = text::normalize(&body.replace("\r\n", "\n"));
+        let (body, notes) = unify_names(&normalized, &groups_for(&normalized, &evidence, segment));
+        for note in notes {
+            println!("段 {} 候選修正 {note}", segment.segment);
+        }
         parts.push(format!(
             "## Ch. {}-{}\n{}",
             segment.start,
@@ -1532,20 +1320,15 @@ pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
             split_long_paragraphs(body.trim())
         ));
     }
-    let assembled = parts.join("\n\n") + "\n";
-    // 先 s2tw 正規化再專名統一，順序不可反。統一選定的音譯里形
-    // 若再跑 s2tw 會被轉回裡形，所以統一後直接寫入不重跑正規化。
-    let normalized = text::normalize(&assembled);
-    let (assembled, notes) = unify_names(&normalized, &groups_for(&normalized));
-    for note in &notes {
-        println!("FIX {note}");
+    let candidate = parts.join("\n\n") + "\n";
+    let status = validate(data, &candidate, &evidence)?;
+    if status == 0 {
+        schema::write(path, &candidate)?;
+        println!("已寫入 {} 段摘要至 {path}", parts.len());
+    } else {
+        println!("摘要驗證失敗，未覆寫 {path}");
     }
-    schema::write(out, &assembled)?;
-    println!(
-        "已組裝 {} 段摘要至 {out}，字形與標題格式由程式保證",
-        data.segments.len()
-    );
-    check_summary(out, plan_path)
+    Ok(status)
 }
 
 /// 去除分段檔自帶標題行，標題一律由 plan 重建。
@@ -1557,48 +1340,23 @@ fn strip_segment_heading(raw: &str) -> String {
     }
 }
 
-/// 摘要格式修復：正規化字形與標點，標題依 plan 順序重建，段間空一行。
-/// 段數與 plan 不符時不重建標題，只正規化並交給 check 報錯。
-pub fn fix_summary(file: &str, plan_path: &str) -> Result<Vec<String>> {
+/// 章號不對時無法判定內容歸屬，禁止按位置重新貼標。
+pub fn fix_summary(file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
-    let content = schema::read(file)?;
-    let normalized = text::normalize(&content);
-    let heads: Vec<_> = heading().captures_iter(&normalized).collect();
-    let mut fixes = Vec::new();
-    if normalized != content {
-        fixes.push("摘要已跑 s2tw 與標點正規化".to_string());
-    }
-    let rebuilt = if heads.len() == data.segments.len() {
-        let mut parts: Vec<String> = Vec::new();
-        for (index, captures) in heads.iter().enumerate() {
-            let whole = captures.get(0).expect("標題比對必有整體範圍");
-            let body_end = heads
-                .get(index + 1)
-                .and_then(|next| next.get(0))
-                .map_or(normalized.len(), |next| next.start());
-            let segment = &data.segments[index];
-            parts.push(format!(
-                "## Ch. {}-{}\n{}",
-                segment.start,
-                segment.end,
-                split_long_paragraphs(normalized[whole.end()..body_end].trim())
-            ));
-        }
-        fixes.push("摘要標題已依 plan 重建，段間空一行，長段落已分行".to_string());
-        parts.join("\n\n") + "\n"
-    } else {
-        normalized
-    };
-    // rebuilt 已正規化，專名統一後直接寫入，理由同 assemble。
-    let (rebuilt, notes) = unify_names(&rebuilt, &groups_for(&rebuilt));
-    fixes.extend(notes);
-    if rebuilt != content {
-        schema::write(file, &rebuilt)?;
-    }
-    for fix in &fixes {
-        println!("FIX {fix}");
-    }
-    Ok(fixes)
+    let content = schema::read(file)?.replace("\r\n", "\n");
+    let parsed = parse_segments(&content);
+    schema::check(
+        heading()
+            .find(&content)
+            .is_some_and(|h| content[..h.start()].trim().is_empty())
+            && parsed.len() == data.segments.len()
+            && parsed
+                .iter()
+                .zip(&data.segments)
+                .all(|(p, s)| (p.start, p.end) == (s.start, s.end)),
+        "段數、章號或首段標題異常，請先確認段落歸屬，未覆寫摘要",
+    )?;
+    publish_summary(&data, parsed.into_iter().map(|s| s.body).collect(), file)
 }
 
 #[cfg(test)]
@@ -1655,6 +1413,7 @@ mod tests {
 
     #[test]
     fn segment_long_chapters_by_hanzi() {
+        assert_eq!(segment_story(&[(1, 100), (2, 30000)], 20000).len(), 2);
         // 長章書一章近預算或超預算，逐章成段，不切章中間。
         let story: Vec<(u64, u64)> = vec![(1, 18000), (2, 25000), (3, 11000), (4, 9000)];
         let segments = segment_story(&story, 20000);
@@ -1889,22 +1648,24 @@ mod tests {
     }
 
     #[test]
-    fn syntax_issues_catch_inserted_fragments_not_normal_narration() {
-        // 三例來自實書修訂插句，逗號子句被句號切開、無主語殘句
-        // 與轉折無對照前文各一型。
-        let bad = parse_segments(
-            "## Ch. 32-32\n他想起留信的懇求，屠村的景象成了揮之不去的噩夢。後悔沒有聽她的話留在原地。戒嚴的原因至此揭曉。\n\n## Ch. 39-39\n他決定先去找對方重新談判。把情報與採礦權當作談判的籌碼。目標轉為借同盟阻止襲擊。\n\n## Ch. 50-50\n坐騎負傷仍載著他逃亡。地龍的忠心救了他一命。聯軍卻以自主參戰拒絕成為他的重擔。\n",
-        );
-        let issues = syntax_issues(&bad);
-        assert_eq!(issues.len(), 3);
-        assert_eq!(issues.iter().filter(|issue| issue.error).count(), 2);
-        assert_eq!(issues.iter().filter(|issue| !issue.error).count(), 1);
-        // 正常敘述不誤殺，有主語的把字句、承前省略的逗號子句鏈、
-        // 名詞化希望是與有對照前文的轉折句都放行。
+    fn syntax_checks_structure_without_verb_lists() {
         let clean = parse_segments(
-            "## Ch. 1-1\n他把情報當作談判的籌碼，低頭求助。把信交給她，轉身離開宅邸。他後悔沒有聽她的話。希望是溫柔的毒藥。她聽完警告，她卻嚴厲斥責他。劍術指導嚴厲卻不留情面，他的身體跟不上。\n",
+            "## Ch. 1-1\n希望就在前方。決定已經公布。將軍把信交給她。她說：「別動！等我。」",
         );
-        assert!(syntax_issues(&clean).is_empty());
+        assert!(!syntax_issues(&clean).iter().any(|i| i.error));
+        for bad in ["他說：「快走。", "風起，。", "她回頭）望向城門。"] {
+            assert!(
+                syntax_issues(&parse_segments(&format!("## Ch. 1-1\n{bad}")))
+                    .iter()
+                    .any(|i| i.error)
+            );
+        }
+        assert_eq!(
+            sentences("她說：「快走！別回頭。」他離開。").0,
+            ["她說：「快走！別回頭。」", "他離開。"]
+        );
+        let inserted = parse_segments("## Ch. 1-1\n守衛封鎖城門。遠方下起大雪。守衛重新打開城門。");
+        assert!(syntax_issues(&inserted).iter().any(|i| !i.error));
     }
 
     #[test]
@@ -1969,6 +1730,28 @@ mod tests {
             redact_future_names("前往聖域", &future, "眾人前往聖域。"),
             "前往聖域"
         );
+    }
+
+    #[test]
+    fn evidence_requires_complete_coverage_and_explicit_attribution() {
+        let slice = "- **表層劇情骨架**：[FACT] 故事開始（Ch. 2）。無章號內容。[FACT] 跨界內容（Ch. 2 – 4）。[INFERENCE] 其他推論（Ch. 2）。[FACT] 反向（Ch. 5-2）。\n- **疑點與反證**：[FACT] 不能採用（Ch. 2）。\n- E01 其他內容 Ch. 2";
+        let items = material_sentences(slice);
+        assert_eq!(items.len(), 2);
+        let plan = segment(1, 1, 3, 100);
+        assert!(items[0].within(&plan));
+        assert!(!items[1].within(&plan));
+    }
+
+    #[test]
+    fn names_have_independent_visibility_and_expiry() {
+        let row = |chapter: u64, name: &str, to: Option<u64>| -> EntityRecord {
+            serde_json::from_value(serde_json::json!({"id":"E01","record_type":"entity","name":name,"aliases":[],"chapter":chapter,"note":"","status":"active","category":"character","valid_to":to})).unwrap()
+        };
+        let evidence = Evidence::from_records(vec![row(8, "真名", None), row(1, "旅人", Some(5))]);
+        assert_eq!(evidence.visible(3)["E01"].name, "旅人");
+        assert_eq!(evidence.future(3).next().unwrap().0, "真名");
+        assert!(evidence.visible(6).is_empty());
+        assert_eq!(evidence.visible(8)["E01"].name, "真名");
     }
 
     #[test]

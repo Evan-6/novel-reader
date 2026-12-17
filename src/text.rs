@@ -1,7 +1,7 @@
 //! 文字層：編碼解碼、OpenCC s2tw、CJK 計數、引文壓縮定位。
 
 use anyhow::{Result, bail};
-use std::sync::OnceLock;
+pub(crate) mod converter;
 
 /// 名稱是否可用於掃描比對。只排除單字，泛稱靠源頭分流與碰撞忽略處理，
 /// 框架不寫死任何題材詞彙。
@@ -9,21 +9,9 @@ pub fn scannable(name: &str) -> bool {
     name.chars().count() >= 2
 }
 
-fn converter() -> &'static ferrous_opencc::OpenCC {
-    static CC: OnceLock<ferrous_opencc::OpenCC> = OnceLock::new();
-    CC.get_or_init(|| {
-        ferrous_opencc::OpenCC::from_config(ferrous_opencc::config::BuiltinConfig::S2tw)
-            .expect("ferrous-opencc s2tw 字典載入失敗")
-    })
-}
-
-/// 引號正規化後做 OpenCC s2tw。對齊 Python 版 core.clean。
-/// s2tw 會把契約詞「離開舞台」轉成異體「離開舞臺」，轉換後統一回舞台，
-/// 兩種輸入寫法都收斂為同一輸出。其餘契約詞經 s2tw 不變，不另設對照。
-/// 只處理契約短語，一般內文的舞臺不動，引文與批次原文仍逐字對齊。
-pub fn clean(s: &str) -> String {
-    let normalized: String = s
-        .chars()
+/// 引號正規化後交由官方 s2tw_jieba 處理。
+fn normalize_quotes(s: &str) -> String {
+    s.chars()
         .map(|c| match c {
             '“' => '「',
             '”' => '」',
@@ -31,176 +19,38 @@ pub fn clean(s: &str) -> String {
             '’' => '』',
             other => other,
         })
-        .collect();
-    fix_conversion(
-        &converter()
-            .convert(&normalized)
-            .replace("離開舞臺", "離開舞台"),
-    )
+        .collect()
 }
 
-/// s2tw 詞組字典的一對多誤判修正。輸入已是繁體時，某些詞組會被
-/// 再次轉錯，例如不是只會轉成不是隻會、唯一出路轉成唯一齣路、
-/// 不准說轉成不準說。修正表只收通用功能詞組，不收任何作品人名，
-/// 保證 clean 冪等，繁體輸入不被轉壞。
-const CONVERSION_FIXES: &[(&str, &str)] = &[
-    ("不是隻會", "不是只會"),
-    ("不是隻有", "不是只有"),
-    ("不是隻是", "不是只是"),
-    ("不是隻要", "不是只要"),
-    ("不是隻能", "不是只能"),
-    ("唯一齣路", "唯一出路"),
-    ("齣路", "出路"),
-    ("齣口", "出口"),
-    ("齣現", "出現"),
-    ("齣發", "出發"),
-    ("齣去", "出去"),
-    ("齣來", "出來"),
-    ("齣手", "出手"),
-    ("齣事", "出事"),
-    ("齣生", "出生"),
-    ("齣名", "出名"),
-    ("齣席", "出席"),
-    ("齣版", "出版"),
-    ("齣租", "出租"),
-    ("齣售", "出售"),
-    ("齣門", "出門"),
-    ("齣國", "出國"),
-    ("齣入", "出入"),
-    ("齣走", "出走"),
-    ("齣逃", "出逃"),
-    ("齣擊", "出擊"),
-    ("齣戰", "出戰"),
-    ("齣面", "出面"),
-    ("齣頭", "出頭"),
-    ("齣聲", "出聲"),
-    ("齣氣", "出氣"),
-    ("齣汗", "出汗"),
-    ("齣血", "出血"),
-    ("齣錯", "出錯"),
-    ("齣嫁", "出嫁"),
-    ("齣軌", "出軌"),
-    ("齣局", "出局"),
-    ("齣線", "出線"),
-    ("齣爐", "出爐"),
-    ("齣鞘", "出鞘"),
-    ("齣竅", "出竅"),
-    ("準許", "准許"),
-    // 准是許可義，準是準確與標準義。s2tw 會把許可義詞組轉成準，
-    // 例如獲准同赴轉成獲準同赴、准許轉成準許。只收許可義通用詞組，
-    // 標準、瞄準、準備、準確、準時、準繩、準則、水準不動。
-    ("獲準", "獲准"),
-    ("批準", "批准"),
-    ("核準", "核准"),
-    ("準予", "准予"),
-    ("準假", "准假"),
-    ("準將", "准將"),
-    ("準尉", "准尉"),
-    ("準考證", "准考證"),
-    ("鄰裡", "鄰里"),
-    ("萬裡長城", "萬里長城"),
-    // 髮是頭髮，發是發生與出發。髮色複合詞常被一對多轉換寫成發，
-    // 只收顏色加髮的通用複合詞，不收作品專名。
-    ("紫發", "紫髮"),
-    ("橘發", "橘髮"),
-    ("黑發", "黑髮"),
-    ("白發", "白髮"),
-    ("紅發", "紅髮"),
-    ("金發", "金髮"),
-    ("銀發", "銀髮"),
-    ("灰發", "灰髮"),
-    ("藍發", "藍髮"),
-    ("綠發", "綠髮"),
-    ("黃發", "黃髮"),
-    ("棕發", "棕髮"),
-    ("粉發", "粉髮"),
-    // 征是遠行征討，徵是徵召徵收。鏈是金屬環相扣，煉是冶煉鍛鍊。
-    // 只收語意明確的通用詞組，鐵煉作冶煉義時不靠單詞硬改。
-    ("出徵", "出征"),
-    ("鐵煉的聲音", "鐵鏈的聲音"),
-    ("拖動鐵煉", "拖動鐵鏈"),
-    ("鐵煉互相", "鐵鏈互相"),
-    ("鐵煉聲", "鐵鏈聲"),
-    ("鎖煉", "鎖鏈"),
-    // 揹是背負義，違背的背是違反義。摺是折疊義，折磨的折是摧折義。
-    // s2tw 詞組字典會把違背轉成違揹、折磨轉成摺磨，只收這兩個
-    // 通用詞組，揹包、揹負、摺紙、摺疊等正常用法不動。
-    ("違揹", "違背"),
-    ("摺磨", "折磨"),
-    // 只作量詞時繁體寫隻。像只後接形容詞組是量詞用法，
-    // 像只會、像只是等副詞用法不收，避免誤改。
-    ("像只丟人", "像隻丟人"),
-];
-
-/// 只在數詞或指示詞後作量詞時應寫隻，例如一只貓、這只手。
-/// 只有、只是、只要、只能、只會等副詞用法不動。後接字元若是
-/// 副詞詞組的第二字，不判量詞。
-fn measure_zhi_at(chars: &[char], i: usize) -> bool {
-    chars.get(i) == Some(&'只')
-        && i > 0
-        && "一二兩三四五六七八九十幾這那每某".contains(chars[i - 1])
-        && chars.get(i + 1).is_some_and(|next| {
-            is_cjk(*next) && !"有是要能會好得怕管顧求想看聽說做".contains(*next)
+pub fn clean(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    converter::convert(&[normalize_quotes(s)])
+        .unwrap_or_else(|err| {
+            eprintln!("繁簡轉換失敗：{err:#}");
+            std::process::exit(1)
         })
+        .pop()
+        .unwrap()
 }
 
-fn fix_conversion(s: &str) -> String {
-    let mut out = s.to_string();
-    for (wrong, right) in CONVERSION_FIXES {
-        if out.contains(wrong) {
-            out = out.replace(wrong, right);
-        }
+/// 回報原文與最終選定寫法的差異，避免把經證據還原的專名再次判錯。
+pub fn conversion_diff(input: &str, expected: &str) -> Vec<String> {
+    if input == expected {
+        return Vec::new();
     }
-    // 不準後接動詞是禁止義，應為不准。不準確、不準時、不準則等
-    // 準字本義詞組保留，句末或標點前的他射得不準也保留。
-    let chars: Vec<char> = out.chars().collect();
-    let mut fixed = String::with_capacity(out.len());
-    for (i, &c) in chars.iter().enumerate() {
-        // 里長是行政職稱，s2tw 會轉成裡長。只在村鄉鎮之後或
-        // 非漢字之後修正，心裡長大這類正常用法不動。
-        if c == '裡'
-            && chars.get(i + 1) == Some(&'長')
-            && (i == 0 || !"心這那哪屋房門手眼".contains(chars[i - 1]))
-            && (i == 0 || !is_cjk(chars[i - 1]) || "村鄉鎮".contains(chars[i - 1]))
-        {
-            fixed.push('里');
-        } else if c == '準'
-            && i > 0
-            && chars[i - 1] == '不'
-            && chars
-                .get(i + 1)
-                .is_some_and(|next| is_cjk(*next) && !"確時則繩備".contains(*next))
-        {
-            fixed.push('准');
-        } else if measure_zhi_at(&chars, i) {
-            fixed.push('隻');
-        } else {
-            fixed.push(c);
-        }
+    if input.chars().count() != expected.chars().count() {
+        return vec!["轉換前後字元數不同".to_string()];
     }
-    fixed
-}
-
-/// 偵測文本中殘留的轉換誤判詞組，回傳命中的錯誤寫法。
-/// 供 summary check 報錯，assemble 與 fix 會經 clean 自動修正。
-pub fn conversion_residues(s: &str) -> Vec<&'static str> {
-    let mut found: Vec<&'static str> = CONVERSION_FIXES
-        .iter()
-        .map(|(wrong, _)| *wrong)
-        .filter(|wrong| s.contains(wrong))
-        .collect();
-    // 不準加動詞的殘留以固定代表詞回報，避免逐字列舉。
-    let chars: Vec<char> = s.chars().collect();
-    let bad_zhun = chars
-        .windows(3)
-        .any(|w| w[0] == '不' && w[1] == '準' && is_cjk(w[2]) && !"確時則繩備".contains(w[2]));
-    if bad_zhun {
-        found.push("不準（禁止義應為不准）");
-    }
-    if (0..chars.len()).any(|i| measure_zhi_at(&chars, i)) {
-        found.push("只（量詞應為隻）");
-    }
-    found
+    input
+        .chars()
+        .zip(expected.chars())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, (a, b))| format!("第 {} 字「{a}」→「{b}」", i + 1))
+        .take(8)
+        .collect()
 }
 
 /// 文件正規化：OpenCC s2tw 加全半形標點與引號統一。
@@ -292,8 +142,18 @@ fn normalize_line(line: &str) -> String {
 /// s2tw 轉換並守衛長度不變。座標以 Unicode scalar 計，
 /// 轉換前後 chars().count() 變動即錯誤停止，確保座標 1:1 對齊。
 pub fn clean_checked(s: &str) -> Result<String> {
-    let out = clean(s);
-    if out.chars().count() != s.chars().count() {
+    Ok(clean_segments(&[s.to_owned()])?.pop().unwrap())
+}
+
+/// 每章一次傳輸，各段獨立分詞，逐段核對 Unicode 座標。
+pub fn clean_segments(segments: &[String]) -> Result<Vec<String>> {
+    let input: Vec<_> = segments.iter().map(|s| normalize_quotes(s)).collect();
+    let out = converter::convert(&input)?;
+    if out
+        .iter()
+        .zip(segments)
+        .any(|(a, b)| a.chars().count() != b.chars().count())
+    {
         bail!("s2tw 長度變動，無法安全對齊");
     }
     Ok(out)
@@ -413,77 +273,48 @@ mod tests {
     }
 
     #[test]
-    fn contract_stage_word_unified_to_wutai() {
-        // 兩種輸入寫法與簡體寫法都收斂為舞台，冪等。
-        assert_eq!(clean("離開舞台"), "離開舞台");
-        assert_eq!(clean("離開舞臺"), "離開舞台");
-        assert_eq!(clean("离开舞台"), "離開舞台");
-        assert_eq!(normalize("他離開舞臺了"), "他離開舞台了");
-        assert_eq!(normalize(&normalize("他離開舞臺了")), "他離開舞台了");
-        // 非契約短語的舞臺不動，避免改動一般內文與引文。
-        assert_eq!(clean("舞臺上燈亮了"), "舞臺上燈亮了");
+    fn taiwan_orthography_and_line_boundaries() {
+        assert_eq!(clean("离开舞台"), "離開舞臺");
+        assert_eq!(
+            clean("白发苍苍，头发很长，发现。"),
+            "白髮蒼蒼，頭髮很長，發現。"
+        );
+        assert_eq!(clean("干净，干部，干杯，干活"), "乾淨，幹部，乾杯，幹活");
+        assert_eq!(clean("铁链，违背，折磨，出征"), "鐵鏈，違背，折磨，出征");
+        assert_eq!(clean("一只猫与这只手"), "一隻貓與這隻手");
+        assert_eq!(clean("风\r\n灯\n😀"), "風\r\n燈\n😀");
+        assert_eq!(clean(""), "");
     }
 
     #[test]
-    fn clean_fixes_one_to_many_overconversion() {
-        // 繁體輸入不被 s2tw 詞組字典轉壞，clean 冪等。
-        for s in [
-            "不是只會待在別人身後",
-            "試煉是唯一出路",
-            "警告他不准說出口",
-            "誰都不准死",
-            "准許他離開",
-            "最後獲准同赴王都",
-            "批准他去",
-            "核准通過",
-            "准予休假",
-            "准假三天",
-            "准將與准尉",
-            "准考證上",
-            "標準瞄準準備準確準時準繩準則水準",
-            "鄰里之間",
-            "村里長來了",
-            "萬里長城",
+    fn conversion_uses_context_and_is_stable() {
+        for (source, expected) in [
+            (
+                "资金发放，奖金发给他，现金发生短缺。",
+                "資金發放，獎金發給他，現金發生短缺。",
+            ),
+            (
+                "一齣現代劇，一齣名劇，唯一出路。",
+                "一齣現代劇，一齣名劇，唯一出路。",
+            ),
+            (
+                "这只代表，那只说明，这只手。",
+                "這只代表，那只說明，這隻手。",
+            ),
+            (
+                "说不准明天，瞄不准目标，谁都不准说。",
+                "說不準明天，瞄不準目標，誰都不準說。",
+            ),
+            (
+                "😀白发少年与白髮老人\r\n头发很长",
+                "😀白髮少年與白髮老人\r\n頭髮很長",
+            ),
         ] {
-            assert_eq!(clean(s), s, "{s}");
-            assert_eq!(clean(&clean(s)), s, "{s}");
+            let out = clean_checked(source).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!(clean(&out), out);
+            assert!(conversion_diff(&out, &clean(&out)).is_empty());
         }
-        // 簡體輸入轉出正確繁體，不帶誤判殘留。
-        assert_eq!(clean("不是只会待在别人身后"), "不是只會待在別人身後");
-        assert_eq!(clean("唯一出路"), "唯一出路");
-        assert_eq!(clean("不准说出口"), "不准說出口");
-        // 正常用法不誤改。
-        assert_eq!(clean("一隻貓"), "一隻貓");
-        assert_eq!(clean("一齣戲"), "一齣戲");
-        assert_eq!(clean("不準確"), "不準確");
-        assert_eq!(clean("他射得不準。"), "他射得不準。");
-        assert_eq!(clean("心裡長大"), "心裡長大");
-        // 殘留偵測抓得到錯誤寫法，正確文本無殘留。
-        assert_eq!(clean("紫發青年與橘發少女"), "紫髮青年與橘髮少女");
-        assert_eq!(
-            clean("討伐隊出徵，聽見鐵煉的聲音"),
-            "討伐隊出征，聽見鐵鏈的聲音"
-        );
-        assert_eq!(clean("出發徵兵，鐵煉成鋼"), "出發徵兵，鐵煉成鋼");
-        assert!(conversion_residues("紫發青年").contains(&"紫發"));
-        assert!(conversion_residues("不是隻會").contains(&"不是隻會"));
-        assert!(conversion_residues("唯一齣路").contains(&"唯一齣路"));
-        assert!(!conversion_residues("他不準說").is_empty());
-        assert!(conversion_residues("不是只會，唯一出路，不准說").is_empty());
-        // 違背與折磨不被 s2tw 轉壞，揹負與摺疊等正常用法不誤改。
-        assert_eq!(clean("違背意願，折磨了他"), "違背意願，折磨了他");
-        assert_eq!(clean("违背意愿，折磨了他"), "違背意願，折磨了他");
-        assert_eq!(clean("揹包與揹負，摺紙與摺疊"), "揹包與揹負，摺紙與摺疊");
-        assert!(conversion_residues("違揹意願").contains(&"違揹"));
-        assert!(conversion_residues("摺磨他").contains(&"摺磨"));
-        // 只作量詞改隻，副詞用法不誤改。
-        assert_eq!(
-            clean("像只丟人現眼的野狗，一只貓與這只手"),
-            "像隻丟人現眼的野狗，一隻貓與這隻手"
-        );
-        assert_eq!(clean("只有他只是只會等待"), "只有他只是只會等待");
-        assert!(conversion_residues("像只丟人現眼的野狗").contains(&"像只丟人"));
-        assert!(conversion_residues("一只貓").contains(&"只（量詞應為隻）"));
     }
 
     #[test]
