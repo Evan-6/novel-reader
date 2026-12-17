@@ -38,8 +38,12 @@ L1 全部驗收後產摘要，預設每 20000 漢字原文一段 500 字：
 novel-reader summary plan
 # 依 prompts/summary.md 專用摘要 skill 逐段寫入 staging/summary_segments/
 novel-reader summary assemble
+# 另一名審核子代理依 prompts/summary_review.md 輸出結構化修訂點，寫手辯論後整段重排
+novel-reader summary assemble
 novel-reader summary check --fix
 ```
+
+摘要寫手與審核者必須是不同子代理。審核只給修訂點，寫手整段重排，禁止段尾插補與終結事件後倒帶。修訂後重跑 assemble 與 check，去重、專名、字形、字數與語句完整性全過才放行。
 
 分篇與跨篇分析同樣由 `orchestrate` 派發，順序是 L1、摘要、L1.5 分篇、L2、L3。產出在書目錄 `accepted/`，切片在 `accepted/L1_slices/`，摘要是 `accepted/summary.md`。查實體與原文用 `novel-reader lookup --help`。
 

@@ -1053,6 +1053,8 @@ pub fn sync_exit_delta(
             "chapter": exit.chapter,
             "note": format!("自動同步{}狀態", need.label),
         }));
+        // 新補紀錄已配對本事件，後續同 ID 事件不得再挪用對齊。
+        consumed.insert(delta.len() - 1);
         fixes.push(format!(
             "{} exits {} Ch. {} 缺 delta {} 紀錄，已自動補入",
             exit.id, need.label, exit.chapter, need.create_status
@@ -1917,6 +1919,31 @@ mod tests {
         let mut delta = Vec::new();
         assert!(sync_exit_delta(&exits, &mut delta, &[]).unwrap().is_empty());
         assert!(delta.is_empty());
+    }
+
+    #[test]
+    fn sync_exit_delta_multiple_missing_deaths_same_id() {
+        // 同 ID 多次死亡且 delta 全缺 dead 時，每個事件各補一筆，
+        // 不得把前一事件新補的紀錄挪去對齊後一事件。
+        let exits = vec![
+            exit_entry("E001", 1, "死亡", false),
+            exit_entry("E001", 2, "死亡", false),
+            exit_entry("E001", 4, "死亡", false),
+        ];
+        let mut delta = vec![
+            entity_record("E001", "active", 1, "登場"),
+            entity_record("E001", "active", 2, "再生"),
+            entity_record("E001", "active", 4, "再再生"),
+        ];
+        let fixes = sync_exit_delta(&exits, &mut delta, &[]).unwrap();
+        assert_eq!(fixes.len(), 3, "{fixes:?}");
+        let dead: Vec<i64> = delta
+            .iter()
+            .filter(|x| str_field(x, "status") == "dead")
+            .map(|x| int_field(x, "chapter").unwrap())
+            .collect();
+        assert_eq!(dead, vec![1, 2, 4]);
+        assert!(sync_exit_delta(&exits, &mut delta, &[]).unwrap().is_empty());
     }
 
     fn entity(id: &str, name: &str, aliases: &[&str]) -> (String, String, BTreeSet<String>) {

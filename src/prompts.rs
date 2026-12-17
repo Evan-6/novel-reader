@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const PROMPTS: [(&str, &str); 5] = [
+const PROMPTS: [(&str, &str); 6] = [
     (
         "L1_subagent_prompt.md",
         include_str!("../prompts/L1_subagent_prompt.md"),
@@ -17,6 +17,10 @@ const PROMPTS: [(&str, &str); 5] = [
     ("L2.md", include_str!("../prompts/L2.md")),
     ("L3.md", include_str!("../prompts/L3.md")),
     ("summary.md", include_str!("../prompts/summary.md")),
+    (
+        "summary_review.md",
+        include_str!("../prompts/summary_review.md"),
+    ),
 ];
 
 /// 把內嵌提示模板安裝到書目錄 prompts/。回傳實際寫入或提示的訊息。

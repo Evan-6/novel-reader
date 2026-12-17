@@ -483,6 +483,23 @@ fn name_groups() -> Vec<NameGroup> {
                 proper_forms.push(form.to_string());
             }
         }
+        // 全名間隔號遺失時生成無間隔號變體，選定寫法固定為 index
+        // canonical 全名。只處理 index 已登記的全名，不猜測專名切分，
+        // 簡稱照常可用，不會被擴寫成全名。
+        if record.name.contains('·') {
+            let joined = record.name.replace('·', "");
+            if joined.chars().count() >= 4
+                && !groups
+                    .iter()
+                    .any(|g| g.id == record.id && g.chosen == record.name)
+            {
+                groups.push(NameGroup {
+                    id: record.id.clone(),
+                    chosen: record.name.clone(),
+                    variants: vec![joined, record.name.clone()],
+                });
+            }
+        }
         for form in proper_forms {
             let chosen = form.replace('裡', "里");
             // 已在相近寫法組內的專名併入該組，選定寫法同步改里形。
@@ -728,6 +745,41 @@ fn split_paragraph(paragraph: &str) -> Vec<String> {
     parts
 }
 
+/// 語句完整性錯誤，段落序號與結尾片段。
+struct IncompleteSentence {
+    paragraph: usize,
+    tail: String,
+}
+
+/// 每段落必須以終止標點結束。允許終止標點後接右引號或右括號，
+/// 省略號也算完整結尾。斷在逗號、頓號、冒號、分號或連接詞
+/// 代表修訂時句子被截斷或補丁未接完，check 必須擋下。
+fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
+    body.split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty() && !paragraph.starts_with('#'))
+        .enumerate()
+        .filter_map(|(index, paragraph)| {
+            let trimmed = paragraph.trim_end_matches(['」', '』', '）', ')', '】', '》']);
+            let complete = trimmed
+                .chars()
+                .last()
+                .is_some_and(|c| "。！？…".contains(c));
+            (!complete).then(|| IncompleteSentence {
+                paragraph: index + 1,
+                tail: paragraph
+                    .chars()
+                    .rev()
+                    .take(24)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?;
@@ -789,6 +841,20 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             dup.where_, dup.score, dup.first, dup.second
         );
     }
+    // 語句完整性是辯論修訂後的確定性 gate，斷句直接不合格。
+    for (index, segment) in parsed.iter().enumerate() {
+        for incomplete in incomplete_sentences(&segment.body) {
+            ok = false;
+            println!(
+                "語句不完整 段 {} Ch. {}-{} 第 {} 段落結尾「{}」，段落必須以句號、問號或驚嘆號結束，整段重排後重跑 check",
+                index + 1,
+                segment.start,
+                segment.end,
+                incomplete.paragraph,
+                incomplete.tail
+            );
+        }
+    }
     let groups = groups_for(&content);
     let hits = name_variant_hits(&content, &groups);
     for (id, chosen, forms) in &hits {
@@ -821,7 +887,7 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
         if ok {
             "全部合格"
         } else {
-            "有不合格項目，依上列指示刪重複、統一專名或修正字形"
+            "有不合格項目，依上列指示整段重排、刪重複、統一專名或修正字形"
         }
     );
     Ok(if ok { 0 } else { 1 })
@@ -1129,6 +1195,32 @@ mod tests {
         }
         // 短段落不動。
         assert_eq!(split_long_paragraphs("短段落。"), "短段落。");
+    }
+
+    #[test]
+    fn incomplete_sentence_ending_rejected() {
+        let parsed = parse_segments(
+            "## Ch. 1-1\n眾人以為攻勢奏效，隊長被掃中後消失，只留下血跡，\n\n## Ch. 2-2\n他說「走吧。」\n\n下一段完整結束！\n",
+        );
+        let found = incomplete_sentences(&parsed[0].body);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].paragraph, 1);
+        assert!(found[0].tail.ends_with('，'));
+        assert!(incomplete_sentences(&parsed[1].body).is_empty());
+    }
+
+    #[test]
+    fn full_name_middle_dot_restored_not_short_name() {
+        let groups = vec![NameGroup {
+            id: "E051".to_string(),
+            chosen: "甲乙·丙丁".to_string(),
+            variants: vec!["甲乙丙丁".to_string(), "甲乙·丙丁".to_string()],
+        }];
+        let (out, notes) = unify_names("甲乙丙丁現身，甲乙隨後離開。", &groups);
+        assert_eq!(out, "甲乙·丙丁現身，甲乙隨後離開。");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(name_variant_hits("甲乙丙丁現身", &groups).len(), 1);
+        assert!(name_variant_hits("甲乙·丙丁現身，甲乙離開", &groups).is_empty());
     }
 
     #[test]

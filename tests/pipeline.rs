@@ -173,7 +173,10 @@ fn pipeline_end_to_end() {
             segment["target_words"].as_u64().unwrap() as usize,
         );
         assert!(segment["source_hanzi"].as_u64().unwrap() > 0);
-        summary.push_str(&format!("## Ch. {start}-{end}\n{}\n\n", "字".repeat(words)));
+        summary.push_str(&format!(
+            "## Ch. {start}-{end}\n{}。\n\n",
+            "字".repeat(words)
+        ));
     }
     write(&book.join("accepted/summary.md"), &summary);
     let out = run(book, &["summary", "check"]);
@@ -284,7 +287,7 @@ fn summary_assemble_normalizes_segments() {
         );
         write(
             &book.join(format!("staging/summary_segments/segment_{segment:03}.md")),
-            &format!("## Ch. 999-999\n风{}", "字".repeat(words - 1)),
+            &format!("## Ch. 999-999\n风{}。", "字".repeat(words - 1)),
         );
     }
     let out = run_ok(book, &["summary", "assemble"]);
