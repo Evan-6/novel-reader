@@ -35,20 +35,28 @@ enum Command {
     Preprocess {
         /// 來源檔，位置參數或 --input 皆可
         file: Option<String>,
+        /// 來源檔，與位置參數二選一，兩者都給以此為準
         #[arg(long = "input")]
         input: Option<String>,
+        /// 來源編碼，utf8 失敗時自動改試 gb18030
         #[arg(long, default_value = "utf8")]
         encoding: String,
+        /// 只匯入前 N 章，含非正文
         #[arg(long)]
         limit: Option<usize>,
+        /// 廣告行正則，命中的行移除
         #[arg(long)]
         ad: Option<String>,
+        /// 非正文章標題正則，可重複給
         #[arg(long = "exclude-title")]
         exclude_title: Vec<String>,
+        /// 只匯入前 N 章正文，非正文不計
         #[arg(long = "story-limit")]
         story_limit: Option<usize>,
+        /// 連載增量追加，餵更新後的完整原文，只切新章
         #[arg(long, conflicts_with = "force")]
         append: bool,
+        /// 清除重匯入，僅無已驗收批次時允許
         #[arg(long)]
         force: bool,
     },
@@ -56,14 +64,19 @@ enum Command {
     Verify {
         /// 批號，位置參數或 --batch 皆可
         batch: Option<usize>,
+        /// 批號，與位置參數二選一，兩者都給以此為準
         #[arg(long = "batch")]
         batch_flag: Option<usize>,
+        /// 閱讀子代理自檢，先自動修復再驗證，不發布
         #[arg(long)]
         selfcheck: bool,
+        /// 驗證前先跑自動修復並印 FIX
         #[arg(long)]
         fix: bool,
+        /// 驗證通過後發布本批，WARNING 須先以 --ack 全數確認
         #[arg(long)]
         publish: bool,
+        /// 確認指定 WARNING ID，可重複給，發布時須與警告全集一致
         #[arg(long)]
         ack: Vec<String>,
     },
@@ -71,77 +84,113 @@ enum Command {
     Entries {
         /// 批號，位置參數或 --batch 皆可
         batch: Option<usize>,
+        /// 批號，與位置參數二選一，兩者都給以此為準
         #[arg(long = "batch")]
         batch_flag: Option<usize>,
     },
+    /// 階段管理，L1 派發、分篇、L2 分析與 L3 合併
     Stages {
         #[command(subcommand)]
         command: StagesCommand,
     },
+    /// 調度狀態機，輸出下一個動作與子代理 brief
     Orchestrate {
+        /// 上一輪 verify 失敗訊息，傳回後下一步為修復
         #[arg(long)]
         failed: Option<String>,
     },
+    /// 分段劇情摘要規劃、組裝與檢查
     Summary {
         #[command(subcommand)]
         command: SummaryCommand,
     },
+    /// 章節、引文與實體檢索
     Lookup {
         #[command(subcommand)]
         command: LookupCommand,
     },
+    /// 固定種子抽樣已驗收批次，產出語意複核包
     Spotcheck {
+        /// 抽樣種子，相同種子結果可重現
         #[arg(long, default_value_t = 0)]
         seed: u64,
+        /// 抽樣批數
         #[arg(long, default_value_t = 3)]
         count: usize,
     },
+    /// 套用未完成的發布交易並刪除交易檔
     Recover,
 }
 
 #[derive(Subcommand)]
 enum StagesCommand {
+    /// 印出章數、已驗收進度、下一批與 L2 L3 狀態
     Status,
+    /// 組裝記憶包並印出下一批 L1 派發參數
     Next,
+    /// 產出分篇視窗素材，未定篇區間每批切片前三行
     Window,
+    /// 驗證 staging/arcs.md 分篇表並發布
     Arcs,
+    /// 產出指定篇的 L2 分析素材包
     Packet {
+        /// 篇號
         arc: usize,
     },
+    /// 驗證指定篇 L2 分析，引文佔位符複驗填入後發布
     Finish {
+        /// 篇號
         arc: usize,
     },
+    /// 合併 L2 篇章與 L3 專題為總檔
     Merge,
+    /// 從既有切片重建 state/recap.md
     Recap,
+    /// 界內章節逐行搜尋關鍵字
     Search {
+        /// 起始章號
         start: usize,
+        /// 結束章號
         end: usize,
+        /// 關鍵字
         word: String,
     },
     /// 產生每 N 批彙總報告，內容取自 recap，格式由程式保證
     Report {
+        /// 起始批號
         from: usize,
+        /// 結束批號
         to: usize,
     },
+    /// 組裝界內素材，已驗收批次給切片，其餘列入重讀
     Bounded {
+        /// 起始章號
         start: usize,
+        /// 結束章號
         end: usize,
     },
 }
 
 #[derive(Subcommand)]
 enum SummaryCommand {
+    /// 依已驗收章節產出分段摘要計畫
     Plan {
+        /// 每段正文章數
         #[arg(long = "chapters-per-segment", default_value_t = 10)]
         chapters_per_segment: usize,
+        /// 每段目標漢字數
         #[arg(long = "words-per-segment", default_value_t = 500)]
         words_per_segment: usize,
+        /// 上限容差比例，下限固定為目標 65%
         #[arg(long, default_value_t = 0.1)]
         tolerance: f64,
     },
+    /// 逐段計漢字並對照計畫容差
     Check {
+        /// 摘要檔路徑
         #[arg(long, default_value = summary::SUMMARY)]
         file: String,
+        /// 計畫檔路徑
         #[arg(long, default_value = summary::PLAN)]
         plan: String,
         /// 先正規化字形與標題格式再檢查
@@ -150,10 +199,13 @@ enum SummaryCommand {
     },
     /// 組裝分段檔為 accepted/summary.md，標題與字形由程式保證
     Assemble {
+        /// 計畫檔路徑
         #[arg(long, default_value = summary::PLAN)]
         plan: String,
+        /// 分段檔目錄
         #[arg(long, default_value = "staging/summary_segments")]
         segments: String,
+        /// 輸出摘要檔路徑
         #[arg(long, default_value = summary::SUMMARY)]
         file: String,
     },
@@ -161,27 +213,41 @@ enum SummaryCommand {
 
 #[derive(Subcommand)]
 enum LookupCommand {
+    /// 印出原文指定章號範圍正文
     Range {
+        /// 原文檔路徑
         file: String,
+        /// 起始章號
         start: usize,
+        /// 結束章號
         end: usize,
+        /// 原文編碼，utf8 失敗時自動改試 gb18030
         #[arg(long, default_value = "utf8")]
         encoding: String,
     },
+    /// 在指定章定位引文並印出座標紀錄
     Quote {
+        /// 原文檔路徑
         file: String,
+        /// 章號
         chapter: usize,
+        /// 引文原句
         text: String,
+        /// 原文編碼，utf8 失敗時自動改試 gb18030
         #[arg(long, default_value = "utf8")]
         encoding: String,
     },
+    /// 查實體最新紀錄、別名與歷史變化
     Entity {
+        /// 實體名稱或別名
         name: String,
         /// 只回傳在該章有效的紀錄，判定 valid_from 與 valid_to 區間。
         #[arg(long)]
         at: Option<u64>,
     },
+    /// 驗證並發布 staging/extra.jsonl 補引文到指定篇
     Supplement {
+        /// 篇號
         arc: usize,
     },
 }
