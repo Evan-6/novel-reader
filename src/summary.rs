@@ -220,7 +220,10 @@ fn clauses(body: &str) -> Vec<String> {
 
 fn bigram_dice(a: &str, b: &str) -> f64 {
     let grams = |s: &str| -> HashSet<(char, char)> {
-        let chars: Vec<char> = s.chars().collect();
+        let chars: Vec<char> = s
+            .chars()
+            .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
+            .collect();
         chars.windows(2).map(|w| (w[0], w[1])).collect()
     };
     let (ga, gb) = (grams(a), grams(b));
@@ -290,6 +293,50 @@ fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     found
 }
 
+/// 相鄰句墊話警告。前句講完事實下句換說法複述結論，字面重疊
+/// 低，子句高相似度門檻抓不到。相鄰兩句另套較嚴格的組合門檻，
+/// bigram Dice 0.18 以上且共享 bigram 至少五個才警告。
+/// 實測正常敘述也有命中，只警告不判不合格，逐組人工確認，
+/// 正常推進新事件可保留，複述結論要刪。門檻再低誤報暴增，
+/// 再高墊話全漏，這是校準後的平衡點。
+fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+    let mut found = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let sentences: Vec<&str> = segment
+            .body
+            .split(['。', '！', '？', '\n'])
+            .map(str::trim)
+            .filter(|s| text::hanzi_count(s) >= 8)
+            .collect();
+        for pair in sentences.windows(2) {
+            let grams = |s: &str| -> HashSet<(char, char)> {
+                let chars: Vec<char> = s
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
+                    .collect();
+                chars.windows(2).map(|w| (w[0], w[1])).collect()
+            };
+            let (ga, gb) = (grams(pair[0]), grams(pair[1]));
+            let shared = ga.intersection(&gb).count();
+            let score = bigram_dice(pair[0], pair[1]);
+            if score >= 0.18 && shared >= 5 {
+                found.push(Duplicate {
+                    score,
+                    where_: format!(
+                        "段 {} Ch. {}-{} 相鄰句",
+                        index + 1,
+                        segment.start,
+                        segment.end
+                    ),
+                    first: pair[0].to_string(),
+                    second: pair[1].to_string(),
+                });
+            }
+        }
+    }
+    found
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -328,6 +375,21 @@ struct NameGroup {
     variants: Vec<String>,
 }
 
+/// 切片全文，選定寫法與術語變體都以素材出現次數計。
+fn load_slices() -> String {
+    let mut slices = String::new();
+    if let Ok(entries) = std::fs::read_dir("accepted/L1_slices") {
+        let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                slices.push_str(&text);
+            }
+        }
+    }
+    slices
+}
+
 /// 從 index 最新紀錄收集實體名稱與別名，依字形相近分組。
 /// 選定寫法以 L1 切片出現次數最高者為準，切片是摘要素材，
 /// 寫法以素材多數為準，不硬編碼任何人名。
@@ -341,17 +403,7 @@ fn name_groups() -> Vec<NameGroup> {
             latest.insert(record.id.clone(), record);
         }
     }
-    // 切片全文供選定寫法計數，讀不到時退回別名順序。
-    let mut slices = String::new();
-    if let Ok(entries) = std::fs::read_dir("accepted/L1_slices") {
-        let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                slices.push_str(&text);
-            }
-        }
-    }
+    let slices = load_slices();
     let mut groups = Vec::new();
     for record in latest.values() {
         let mut forms: Vec<String> = Vec::new();
@@ -410,14 +462,163 @@ fn name_groups() -> Vec<NameGroup> {
                 });
             }
         }
+        // 音譯專名的裡是 s2tw 過度轉換，里才是音譯字形，例如
+        // 里昂、里卡德這類寫法轉換後變裡昂、裡卡德。index 的
+        // name 與 aliases 依契約都是專名與馬甲，不是描述性稱謂，
+        // 專名裡的裡一律生成里形變體並選定里形，不硬編碼人名。
+        // 一般內文的裡面、心裡、森林裡不在專名表內，不受影響。
+        let mut proper_forms: Vec<String> = Vec::new();
+        let proper_candidates: Vec<&String> = std::iter::once(&record.name)
+            .chain(std::iter::once(&short_name))
+            .chain(record.aliases.iter())
+            .collect();
+        for form in proper_candidates {
+            let form = form.trim();
+            let len = form.chars().count();
+            if (2..=10).contains(&len)
+                && form.contains('裡')
+                && !form.contains('的')
+                && !proper_forms.iter().any(|f| f == form)
+            {
+                proper_forms.push(form.to_string());
+            }
+        }
+        for form in proper_forms {
+            let chosen = form.replace('裡', "里");
+            // 已在相近寫法組內的專名併入該組，選定寫法同步改里形。
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|g| g.id == record.id && g.variants.iter().any(|v| v == &form))
+            {
+                if !group.variants.iter().any(|v| v == &chosen) {
+                    group.variants.push(chosen);
+                }
+                if group.chosen.contains('裡') {
+                    group.chosen = group.chosen.replace('裡', "里");
+                }
+            } else if !groups
+                .iter()
+                .any(|g| g.id == record.id && g.chosen == chosen)
+            {
+                groups.push(NameGroup {
+                    id: record.id.clone(),
+                    chosen: chosen.clone(),
+                    variants: vec![form, chosen],
+                });
+            }
+        }
     }
+    groups
+}
+
+/// 術語異體變體組。回與迴是常見異體混用，同一術語在切片與
+/// 摘要出現兩種寫法時，以切片多數寫法為準統一。裡與里語意
+/// 不同且專名已由音譯機制處理，不納入術語統一，避免方位詞彙
+/// 被誤改或把專名里形轉回去。
+/// 候選術語取摘要中含混用字的三到五字片段，變體在切片出現至少
+/// 五次且為原寫法兩倍以上才成立，避免把正常詞彙誤統一。
+/// 不硬編碼任何作品術語，選定寫法完全由素材次數決定。
+fn term_groups(content: &str, slices: &str) -> Vec<NameGroup> {
+    const CONFUSABLE: &[(char, char)] = &[
+        ('回', '迴'),
+        ('迴', '回'),
+        ('臺', '台'),
+        ('台', '臺'),
+        ('麼', '麽'),
+        ('麽', '麼'),
+    ];
+    let chars: Vec<char> = content.chars().collect();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for len in (3..=5).rev() {
+        for window in chars.windows(len) {
+            if !window.iter().all(|c| text::hanzi_count(&c.to_string()) > 0) {
+                continue;
+            }
+            for (i, c) in window.iter().enumerate() {
+                let Some((_, alt)) = CONFUSABLE.iter().find(|(from, _)| from == c) else {
+                    continue;
+                };
+                let term: String = window.iter().collect();
+                let mut variant_chars = window.to_vec();
+                variant_chars[i] = *alt;
+                let variant: String = variant_chars.iter().collect();
+                if candidates.iter().any(|(t, v)| t == &term && v == &variant) {
+                    continue;
+                }
+                let term_count = slices.matches(term.as_str()).count();
+                let variant_count = slices.matches(variant.as_str()).count();
+                if variant_count >= 5 && variant_count > term_count * 2 {
+                    candidates.push((term, variant));
+                }
+            }
+        }
+    }
+    // 長術語優先，子片段與包含已選術語的片段不重複建組。
+    candidates.sort_by_key(|(term, _)| std::cmp::Reverse(term.chars().count()));
+    let mut groups: Vec<NameGroup> = Vec::new();
+    for (term, variant) in candidates {
+        if groups
+            .iter()
+            .any(|g| g.chosen.contains(&variant) || variant.contains(&g.chosen))
+        {
+            continue;
+        }
+        groups.push(NameGroup {
+            id: "術語".to_string(),
+            chosen: variant.clone(),
+            variants: vec![term, variant],
+        });
+    }
+    groups
+}
+
+/// 摘要專名統一的全部變體組，實體譯名加術語異體。
+fn groups_for(content: &str) -> Vec<NameGroup> {
+    let mut groups = name_groups();
+    groups.extend(term_groups(content, &load_slices()));
     groups
 }
 
 /// 譯名變體命中，實體 ID、選定寫法與各寫法次數。
 type NameHit = (String, String, Vec<(String, usize)>);
 
-/// 摘要中實際出現多種寫法的變體組與各寫法次數。
+/// 某寫法在文本中可統一替換的出現次數。後接間隔號是全名
+/// 一部分不計。二字簡稱只在之字結構或句讀前計，避免理由裡、
+/// 由裡面這類一般詞彙被誤認成專名簡稱。
+fn count_form(content: &str, form: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = content;
+    let mut prev: Option<char> = None;
+    while let Some(pos) = rest.find(form) {
+        let before = &rest[..pos];
+        let after = &rest[pos + form.len()..];
+        let prev_char = before.chars().last().or(prev);
+        if replaceable(prev_char, after, form) {
+            count += 1;
+        }
+        prev = form.chars().last();
+        rest = after;
+    }
+    count
+}
+
+fn replaceable(prev: Option<char>, after: &str, form: &str) -> bool {
+    if after.starts_with('·') {
+        return false;
+    }
+    if form.chars().count() == 2 {
+        let next = after.chars().next();
+        let boundary =
+            next.is_none() || next.is_some_and(|c| "之的，。、；：！？」』）\n ".contains(c));
+        // 理由裡的由裡是一般詞彙的一部分，不是專名簡稱。
+        return boundary && prev != Some('理');
+    }
+    true
+}
+
+/// 摘要中出現非選定寫法的變體組與各寫法次數。
+/// 只出現錯誤寫法、選定寫法未出現也算不統一，check 必須擋下，
+/// 否則專名裡形與術語異體在選定寫法缺席時會漏檢。
 fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
     groups
         .iter()
@@ -425,10 +626,11 @@ fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
             let hits: Vec<(String, usize)> = group
                 .variants
                 .iter()
-                .map(|form| (form.clone(), content.matches(form.as_str()).count()))
+                .map(|form| (form.clone(), count_form(content, form)))
                 .filter(|(_, count)| *count > 0)
                 .collect();
-            (hits.len() > 1).then(|| (group.id.clone(), group.chosen.clone(), hits))
+            let has_wrong = hits.iter().any(|(form, _)| form != &group.chosen);
+            has_wrong.then(|| (group.id.clone(), group.chosen.clone(), hits))
         })
         .collect()
 }
@@ -451,20 +653,25 @@ fn unify_names(content: &str, groups: &[NameGroup]) -> (String, Vec<String>) {
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
         let mut count = 0usize;
+        let mut prev: Option<char> = None;
         while let Some(pos) = rest.find(form) {
+            let before = &rest[..pos];
             let after = &rest[pos + form.len()..];
-            rebuilt.push_str(&rest[..pos]);
-            if after.starts_with('·') {
-                rebuilt.push_str(form);
-            } else {
+            let prev_char = before.chars().last().or(prev);
+            rebuilt.push_str(before);
+            if replaceable(prev_char, after, form) {
                 rebuilt.push_str(chosen);
                 count += 1;
+                prev = chosen.chars().last();
+            } else {
+                rebuilt.push_str(form);
+                prev = form.chars().last();
             }
             rest = after;
         }
         rebuilt.push_str(rest);
         if count > 0 {
-            notes.push(format!("譯名 {form} 統一為 {chosen}，共 {count} 處"));
+            notes.push(format!("專名 {form} 統一為 {chosen}，共 {count} 處"));
             out = rebuilt;
         }
     }
@@ -574,7 +781,15 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     if dup_errors > 0 {
         ok = false;
     }
-    let groups = name_groups();
+    // 相鄰句墊話只警告不判不合格，逐組確認是否複述結論。
+    let adjacent = adjacent_warnings(&parsed);
+    for dup in &adjacent {
+        println!(
+            "相鄰句墊話警告 {} 相似度 {:.2}「{}」與「{}」",
+            dup.where_, dup.score, dup.first, dup.second
+        );
+    }
+    let groups = groups_for(&content);
     let hits = name_variant_hits(&content, &groups);
     for (id, chosen, forms) in &hits {
         ok = false;
@@ -583,7 +798,7 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             .map(|(form, count)| format!("{form} {count} 次"))
             .collect();
         println!(
-            "譯名不統一 {id} {}，應統一為 {chosen}，跑 summary assemble 或 check --fix 自動統一",
+            "專名不統一 {id} {}，應統一為 {chosen}，跑 summary assemble 或 check --fix 自動統一",
             listed.join("、")
         );
     }
@@ -595,15 +810,18 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             residues.join("、")
         );
     }
-    if dup_warnings > 0 || dup_errors > 0 {
-        println!("重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組");
+    if dup_warnings > 0 || dup_errors > 0 || !adjacent.is_empty() {
+        println!(
+            "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組",
+            adjacent.len()
+        );
     }
     println!(
         "{}",
         if ok {
             "全部合格"
         } else {
-            "有不合格項目，依上列指示刪重複、統一譯名或修正字形"
+            "有不合格項目，依上列指示刪重複、統一專名或修正字形"
         }
     );
     Ok(if ok { 0 } else { 1 })
@@ -627,12 +845,14 @@ pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
         ));
     }
     let assembled = parts.join("\n\n") + "\n";
-    // 譯名統一在寫入前做，字形正規化由 write_document 保證。
-    let (assembled, notes) = unify_names(&assembled, &name_groups());
+    // 先 s2tw 正規化再專名統一，順序不可反。統一選定的音譯里形
+    // 若再跑 s2tw 會被轉回裡形，所以統一後直接寫入不重跑正規化。
+    let normalized = text::normalize(&assembled);
+    let (assembled, notes) = unify_names(&normalized, &groups_for(&normalized));
     for note in &notes {
         println!("FIX {note}");
     }
-    schema::write_document(out, &assembled)?;
+    schema::write(out, &assembled)?;
     println!(
         "已組裝 {} 段摘要至 {out}，字形與標題格式由程式保證",
         data.segments.len()
@@ -681,10 +901,11 @@ pub fn fix_summary(file: &str, plan_path: &str) -> Result<Vec<String>> {
     } else {
         normalized
     };
-    let (rebuilt, notes) = unify_names(&rebuilt, &name_groups());
+    // rebuilt 已正規化，專名統一後直接寫入，理由同 assemble。
+    let (rebuilt, notes) = unify_names(&rebuilt, &groups_for(&rebuilt));
     fixes.extend(notes);
     if rebuilt != content {
-        schema::write_document(file, &rebuilt)?;
+        schema::write(file, &rebuilt)?;
     }
     for fix in &fixes {
         println!("FIX {fix}");
@@ -808,6 +1029,20 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_padding_warned_not_normal_narration() {
+        // 相鄰句換說法複述結論，字面重疊低，組合門檻警告。
+        let padded = parse_segments(
+            "## Ch. 1-1\n銀髮少女與同行的帕克出手救治了他，帕克還勸她接受昴的幫忙，認為昴沒有惡意。銀髮少女原本不願牽連陌生人，是帕克說沒有從昴身上感覺到惡意，她才接受他的協助。\n",
+        );
+        assert_eq!(adjacent_warnings(&padded).len(), 1);
+        // 正常推進新事件的相鄰句不警告。
+        let normal = parse_segments(
+            "## Ch. 1-1\n昴在王都醒來，遇見銀髮少女，陪她追查徽章下落。兩人循線前往貧民窟，入夜後抵達贓物庫門前。\n",
+        );
+        assert!(adjacent_warnings(&normal).is_empty());
+    }
+
+    #[test]
     fn name_variants_unified_not_descriptive_aliases() {
         assert!(name_variant("菲莉絲", "菲利絲"));
         assert!(name_variant("菲利絲", "菲利克斯"));
@@ -828,6 +1063,58 @@ mod tests {
         let hits = name_variant_hits("菲利絲與菲莉絲", &groups);
         assert_eq!(hits.len(), 1);
         assert!(name_variant_hits("菲莉絲與菲莉絲", &groups).is_empty());
+        // 只出現錯誤寫法、選定寫法缺席也擋下。
+        assert_eq!(name_variant_hits("菲利絲治療昴", &groups).len(), 1);
+        // 全名間隔號前段不算錯誤寫法，不會永遠擋下。
+        assert!(name_variant_hits("菲利克斯·阿蓋爾在旁", &groups).is_empty());
+    }
+
+    #[test]
+    fn proper_name_li_unified_with_guard() {
+        // 音譯專名裡形統一為里形，二字簡稱只在之字結構替換，
+        // 理由裡、由裡面等一般詞彙不誤改。
+        let groups = vec![
+            NameGroup {
+                id: "E019".to_string(),
+                chosen: "由里烏斯".to_string(),
+                variants: vec!["由裡烏斯".to_string(), "由里烏斯".to_string()],
+            },
+            NameGroup {
+                id: "E019".to_string(),
+                chosen: "由里".to_string(),
+                variants: vec!["由裡".to_string(), "由里".to_string()],
+            },
+            NameGroup {
+                id: "E037".to_string(),
+                chosen: "里卡德".to_string(),
+                variants: vec!["裡卡德".to_string(), "里卡德".to_string()],
+            },
+        ];
+        let (out, notes) = unify_names(
+            "由裡烏斯以由裡之名率援軍，裡卡德在旁。他的理由裡沒有由裡面。",
+            &groups,
+        );
+        assert_eq!(
+            out,
+            "由里烏斯以由里之名率援軍，里卡德在旁。他的理由裡沒有由裡面。"
+        );
+        assert_eq!(notes.len(), 3);
+        assert_eq!(name_variant_hits("由裡烏斯來了", &groups).len(), 1);
+        assert!(name_variant_hits("由里烏斯來了，理由裡沒有", &groups).is_empty());
+    }
+
+    #[test]
+    fn term_variant_unified_by_slice_majority() {
+        // 術語異體以切片多數寫法為準，不硬編碼術語。
+        let slices = "死亡迴歸發動。".repeat(9) + "死亡回歸一次。";
+        let groups = term_groups("他說出死亡回歸的禁忌，死亡迴歸再次發動。", &slices);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].chosen, "死亡迴歸");
+        let (out, _) = unify_names("他說出死亡回歸的禁忌。", &groups);
+        assert_eq!(out, "他說出死亡迴歸的禁忌。");
+        // 切片次數不足或接近時不建組，避免誤統一正常詞彙。
+        assert!(term_groups("回歸自然。", "迴歸自然。迴歸自然。").is_empty());
+        assert!(term_groups("死亡回歸。", &"死亡迴歸。死亡回歸。".repeat(4)).is_empty());
     }
 
     #[test]
