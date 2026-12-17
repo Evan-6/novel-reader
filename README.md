@@ -32,7 +32,7 @@ novel-reader verify 1 --fix --publish
 novel-reader orchestrate
 ```
 
-L1 全部驗收後產摘要，預設每 10 章 500 字：
+L1 全部驗收後產摘要，預設每 20000 漢字原文一段 500 字：
 
 ```bash
 novel-reader summary plan

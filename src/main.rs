@@ -175,9 +175,9 @@ enum StagesCommand {
 enum SummaryCommand {
     /// 依已驗收章節產出分段摘要計畫
     Plan {
-        /// 每段正文章數
-        #[arg(long = "chapters-per-segment", default_value_t = 10)]
-        chapters_per_segment: usize,
+        /// 每段原文漢字預算，章節邊界對齊
+        #[arg(long = "hanzi-per-segment", default_value_t = 20000)]
+        hanzi_per_segment: usize,
         /// 每段目標漢字數
         #[arg(long = "words-per-segment", default_value_t = 500)]
         words_per_segment: usize,
@@ -346,11 +346,11 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Summary { command } => match command {
             SummaryCommand::Plan {
-                chapters_per_segment,
+                hanzi_per_segment,
                 words_per_segment,
                 tolerance,
             } => {
-                summary::plan(chapters_per_segment, words_per_segment, tolerance)?;
+                summary::plan(hanzi_per_segment, words_per_segment, tolerance)?;
             }
             SummaryCommand::Check { file, plan, fix } => {
                 if fix {

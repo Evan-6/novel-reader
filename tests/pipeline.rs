@@ -157,10 +157,22 @@ fn pipeline_end_to_end() {
     assert!(out.contains("\"verified_through\": 34"), "{out}");
 
     // 分段摘要 plan 與 check
-    let out = run_ok(book, &["summary", "plan"]);
+    // fixture 每章約 12 漢字，預算 120 約 10 章一段。
+    let out = run_ok(book, &["summary", "plan", "--hanzi-per-segment", "120"]);
     assert!(out.contains("4 段"), "{out}");
+    let plan: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan["hanzi_per_segment"], 120);
     let mut summary = String::new();
-    for (start, end, words) in [(1, 10, 500), (11, 20, 500), (21, 30, 500), (31, 34, 200)] {
+    for segment in plan["segments"].as_array().unwrap() {
+        let (start, end, words) = (
+            segment["start"].as_u64().unwrap(),
+            segment["end"].as_u64().unwrap(),
+            segment["target_words"].as_u64().unwrap() as usize,
+        );
+        assert!(segment["source_hanzi"].as_u64().unwrap() > 0);
         summary.push_str(&format!("## Ch. {start}-{end}\n{}\n\n", "字".repeat(words)));
     }
     write(&book.join("accepted/summary.md"), &summary);
@@ -174,7 +186,7 @@ fn pipeline_end_to_end() {
     // 字數超標 exit code 非零
     write(
         &book.join("accepted/summary.md"),
-        &summary.replace(&"字".repeat(500), &"字".repeat(900)),
+        &summary.replace(&"字".repeat(400), &"字".repeat(900)),
     );
     let out = run(book, &["summary", "check"]);
     assert!(!out.status.success());
@@ -259,9 +271,17 @@ fn summary_assemble_normalizes_segments() {
         b1["end"].as_u64().unwrap() as usize,
     );
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
-    run_ok(book, &["summary", "plan"]);
+    run_ok(book, &["summary", "plan", "--hanzi-per-segment", "120"]);
     // 分段檔混入簡體與自帶錯誤標題，組裝時由程式重建。
-    for (segment, words) in [(1, 500), (2, 350)] {
+    let plan: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
+    )
+    .unwrap();
+    for segment in plan["segments"].as_array().unwrap() {
+        let (segment, words) = (
+            segment["segment"].as_u64().unwrap(),
+            segment["target_words"].as_u64().unwrap() as usize,
+        );
         write(
             &book.join(format!("staging/summary_segments/segment_{segment:03}.md")),
             &format!("## Ch. 999-999\n风{}", "字".repeat(words - 1)),

@@ -602,6 +602,8 @@ pub struct SummarySegment {
     pub end: u64,
     pub story_chapters: u64,
     #[serde(default)]
+    pub source_hanzi: u64,
+    #[serde(default)]
     pub target_words: i64,
     #[serde(default)]
     pub min_words: i64,
@@ -617,7 +619,8 @@ pub struct SummarySegment {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SummaryPlan {
-    pub chapters_per_segment: u64,
+    #[serde(default)]
+    pub hanzi_per_segment: u64,
     #[serde(default)]
     pub words_per_segment: u64,
     #[serde(default)]
@@ -652,7 +655,7 @@ mod tests {
         // progress L1 狀態值不在 enum 內應報錯。
         assert!(serde_json::from_str::<Progress>(r#"{"L1":{"1":"done"}}"#).is_err());
         // summary plan segment 章號型別漂移應報錯。
-        let bad_plan = r#"{"chapters_per_segment":10,"segments":[{"segment":1,"start":"1","end":10,"story_chapters":10}]}"#;
+        let bad_plan = r#"{"hanzi_per_segment":20000,"segments":[{"segment":1,"start":"1","end":10,"story_chapters":10}]}"#;
         assert!(serde_json::from_str::<SummaryPlan>(bad_plan).is_err());
     }
 

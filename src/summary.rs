@@ -25,14 +25,35 @@ fn py_round(value: f64) -> i64 {
     value.round_ties_even() as i64
 }
 
-/// 舊 plan 尾段未滿段時，回傳尾段章號範圍供新 plan 標記重寫。
-/// 舊 plan 不存在、無段落或尾段已滿段時回傳 None。
-fn old_tail(old: Option<&SummaryPlan>, chapters_per_segment: usize) -> Option<(u64, u64)> {
+/// 舊 plan 尾段未滿預算時，回傳尾段章號範圍供新 plan 標記重寫。
+/// 舊 plan 不存在、無段落或尾段已滿預算時回傳 None。
+fn old_tail(old: Option<&SummaryPlan>, hanzi_per_segment: usize) -> Option<(u64, u64)> {
     let last = old?.segments.last()?;
-    if last.story_chapters >= chapters_per_segment as u64 {
+    if last.source_hanzi >= hanzi_per_segment as u64 {
         return None;
     }
     Some((last.start, last.end))
+}
+
+/// 依原文漢字預算切段，累積正文章節，下一章會超預算且本段已達半預算就切。
+/// 本段未達半預算時併入下一章，避免序章等短章自成一段。章節邊界對齊，
+/// 單章超過預算時自成一段。回傳每段的章號與原文漢字數清單。
+fn segment_story(story: &[(u64, u64)], hanzi_per_segment: u64) -> Vec<Vec<(u64, u64)>> {
+    let mut segments: Vec<Vec<(u64, u64)>> = Vec::new();
+    let mut current: Vec<(u64, u64)> = Vec::new();
+    let mut current_hanzi: u64 = 0;
+    for &(chapter, hanzi) in story {
+        if current_hanzi * 2 >= hanzi_per_segment && current_hanzi + hanzi > hanzi_per_segment {
+            segments.push(std::mem::take(&mut current));
+            current_hanzi = 0;
+        }
+        current.push((chapter, hanzi));
+        current_hanzi += hanzi;
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
 }
 
 /// 判斷新段落是否涵蓋舊尾段範圍，涵蓋者需要重寫。
@@ -44,11 +65,11 @@ fn needs_rewrite(start: u64, end: u64, tail: Option<(u64, u64)>) -> bool {
 }
 
 pub fn plan(
-    chapters_per_segment: usize,
+    hanzi_per_segment: usize,
     words_per_segment: usize,
     tolerance: f64,
 ) -> Result<SummaryPlan> {
-    schema::check(chapters_per_segment >= 1, "每段章數至少 1")?;
+    schema::check(hanzi_per_segment >= 1, "每段原文漢字預算至少 1")?;
     schema::check(words_per_segment >= 1, "每段字數至少 1")?;
     schema::check((0.0..1.0).contains(&tolerance), "容差須在 0 與 1 之間")?;
 
@@ -58,7 +79,7 @@ pub fn plan(
     } else {
         None
     };
-    let tail = old_tail(old.as_ref(), chapters_per_segment);
+    let tail = old_tail(old.as_ref(), hanzi_per_segment);
 
     let manifest = schema::load_manifest()?;
     let progress = schema::current()?;
@@ -71,21 +92,33 @@ pub fn plan(
     for batch in &verified {
         covered.extend(batch.start..=batch.end);
     }
-    let story: Vec<u64> = manifest
+    // 原文漢字數以正文 span 計，不含章標題與非正文。
+    let raw = schema::original(&manifest)?;
+    let story: Vec<(u64, u64)> = manifest
         .chapters
         .iter()
         .enumerate()
         .filter(|(index, chapter)| chapter.story && covered.contains(&(*index as u64 + 1)))
-        .map(|(index, _)| index as u64 + 1)
+        .map(|(index, chapter)| {
+            let hanzi: usize = chapter
+                .spans
+                .iter()
+                .map(|[a, b]| text::hanzi_count_chars(&raw[*a as usize..*b as usize]))
+                .sum();
+            (index as u64 + 1, hanzi as u64)
+        })
         .collect();
     schema::check(!story.is_empty(), "尚無已驗收正文章節，先完成至少一批 L1")?;
 
     let mut segments: Vec<SummarySegment> = Vec::new();
-    for part in story.chunks(chapters_per_segment) {
+    for part in segment_story(&story, hanzi_per_segment as u64) {
+        let source_hanzi: u64 = part.iter().map(|(_, hanzi)| hanzi).sum();
+        // 目標字數按段內原文漢字比例，尾段不足預算時比例縮小，
+        // 長章段超過預算時比例放大，壓縮密度一致。
         let target =
-            py_round(words_per_segment as f64 * part.len() as f64 / chapters_per_segment as f64);
-        let start = part[0];
-        let end = part[part.len() - 1];
+            py_round(words_per_segment as f64 * source_hanzi as f64 / hanzi_per_segment as f64);
+        let start = part[0].0;
+        let end = part[part.len() - 1].0;
         let segment_batches: Vec<u64> = verified
             .iter()
             .filter(|batch| batch.start <= end && batch.end >= start)
@@ -96,6 +129,7 @@ pub fn plan(
             start,
             end,
             story_chapters: part.len() as u64,
+            source_hanzi,
             target_words: target,
             // 非對稱容差：下限放寬到目標 65%，慢節奏段落不逼複讀灌水，
             // 上限仍嚴卡防膨脹。
@@ -115,7 +149,7 @@ pub fn plan(
     let total_target: i64 = segments.iter().map(|segment| segment.target_words).sum();
     let unverified = total_story - story.len();
     let data = SummaryPlan {
-        chapters_per_segment: chapters_per_segment as u64,
+        hanzi_per_segment: hanzi_per_segment as u64,
         words_per_segment: words_per_segment as u64,
         tolerance,
         segments,
@@ -272,12 +306,13 @@ pub fn fix_summary(file: &str, plan_path: &str) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
-    fn segment(segment: u64, start: u64, end: u64, story_chapters: u64) -> SummarySegment {
+    fn segment(segment: u64, start: u64, end: u64, source_hanzi: u64) -> SummarySegment {
         SummarySegment {
             segment,
             start,
             end,
-            story_chapters,
+            story_chapters: end - start + 1,
+            source_hanzi,
             target_words: 0,
             min_words: 0,
             max_words: 0,
@@ -289,7 +324,7 @@ mod tests {
 
     fn plan_with(segments: Vec<SummarySegment>) -> SummaryPlan {
         SummaryPlan {
-            chapters_per_segment: 10,
+            hanzi_per_segment: 20000,
             words_per_segment: 0,
             tolerance: 0.0,
             segments,
@@ -302,8 +337,8 @@ mod tests {
 
     #[test]
     fn rewrite_marks_segment_covering_old_tail() {
-        let old = plan_with(vec![segment(1, 1, 10, 10), segment(2, 11, 13, 3)]);
-        let tail = old_tail(Some(&old), 10);
+        let old = plan_with(vec![segment(1, 1, 10, 21000), segment(2, 11, 13, 6000)]);
+        let tail = old_tail(Some(&old), 20000);
         assert_eq!(tail, Some((11, 13)));
         assert!(!needs_rewrite(1, 10, tail));
         assert!(needs_rewrite(11, 20, tail));
@@ -313,10 +348,42 @@ mod tests {
 
     #[test]
     fn full_tail_or_missing_plan_needs_no_rewrite() {
-        let old = plan_with(vec![segment(1, 1, 10, 10)]);
-        assert_eq!(old_tail(Some(&old), 10), None);
-        assert_eq!(old_tail(None, 10), None);
+        let old = plan_with(vec![segment(1, 1, 10, 21000)]);
+        assert_eq!(old_tail(Some(&old), 20000), None);
+        assert_eq!(old_tail(None, 20000), None);
         assert!(!needs_rewrite(1, 10, None));
+    }
+
+    #[test]
+    fn segment_long_chapters_by_hanzi() {
+        // 長章書一章近預算或超預算，逐章成段，不切章中間。
+        let story: Vec<(u64, u64)> = vec![(1, 18000), (2, 25000), (3, 11000), (4, 9000)];
+        let segments = segment_story(&story, 20000);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0], vec![(1, 18000)]);
+        assert_eq!(segments[1], vec![(2, 25000)]);
+        assert_eq!(segments[2], vec![(3, 11000), (4, 9000)]);
+        // 單章超預算自成一段。
+        let story: Vec<(u64, u64)> = vec![(1, 30000), (2, 30000)];
+        assert_eq!(segment_story(&story, 20000).len(), 2);
+        // 短章未達半預算時併入下一章，不自成一段。
+        let story: Vec<(u64, u64)> = vec![(1, 500), (2, 18000), (3, 18000)];
+        let segments = segment_story(&story, 20000);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0], vec![(1, 500), (2, 18000)]);
+    }
+
+    #[test]
+    fn segment_short_chapters_near_ten_per_segment() {
+        // 短章書每章約 2000 漢字，約 10 章一段，近似舊行為。
+        let story: Vec<(u64, u64)> = (1..=25).map(|n| (n, 2000)).collect();
+        let segments = segment_story(&story, 20000);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].len(), 10);
+        assert_eq!(segments[1].len(), 10);
+        // 尾段不足預算，保留為最後一段供比例縮小。
+        assert_eq!(segments[2].len(), 5);
+        assert_eq!(segments[2].iter().map(|(_, h)| h).sum::<u64>(), 10000);
     }
 
     #[test]
