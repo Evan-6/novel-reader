@@ -77,6 +77,9 @@ enum Command {
         /// 驗證通過後發布本批，WARNING 須先以 --ack 全數確認
         #[arg(long)]
         publish: bool,
+        /// 定點修復已驗收批次，只替換切片，不追加 index、recap 與 rolling state
+        #[arg(long)]
+        repair: bool,
         /// 確認指定 WARNING ID，可重複給，發布時須與警告全集一致
         #[arg(long)]
         ack: Vec<String>,
@@ -301,12 +304,13 @@ fn run(cli: Cli) -> Result<i32> {
             selfcheck,
             fix,
             publish,
+            repair,
             ack,
         } => {
             let batch = batch_flag
                 .or(batch)
                 .ok_or_else(|| anyhow::anyhow!("缺少批號，位置參數或 --batch"))?;
-            verify::verify(batch, selfcheck, fix, publish, &ack)?
+            verify::verify(batch, selfcheck, fix, publish, repair, &ack)?
         }
         Command::Entries { batch, batch_flag } => {
             let batch = batch_flag

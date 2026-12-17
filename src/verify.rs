@@ -64,6 +64,16 @@ pub(crate) fn load_hist() -> Result<Vec<IndexRecord>> {
     Ok(hist)
 }
 
+/// 定點修復的驗證脈絡：index 已含本批與下游批次的紀錄，
+/// 只保留本批起始章之前的歷史，重現首次發布時的對照基準。
+/// 否則 delta 對照最新紀錄會誤報狀態時間倒序，提及交叉檢查
+/// 也會拿尚未登場的實體掃本批原文。
+fn hist_before(hist: Vec<IndexRecord>, start: i64) -> Vec<IndexRecord> {
+    hist.into_iter()
+        .filter(|x| (x.chapter() as i64) < start)
+        .collect()
+}
+
 fn last_of(hist: &[IndexRecord]) -> BTreeMap<String, IndexRecord> {
     hist.iter()
         .map(|x| (x.id().to_string(), x.clone()))
@@ -599,7 +609,7 @@ fn normalize_delta_value(value: &mut Value) {
 }
 
 /// 修正條目組裝後 delta 的語意不一致，回傳修正說明清單。
-pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
+pub fn fix_staging(batch: usize, repair: bool) -> Result<Vec<String>> {
     let manifest = schema::load_manifest()?;
     let b = manifest.batches.get(batch.wrapping_sub(1));
     let start = b.map(|b| b.start as i64).unwrap_or_default();
@@ -610,6 +620,13 @@ pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
     let mut delta = schema::rows("staging/index_delta.jsonl")?;
     fixes.extend(normalize_delta(&mut delta));
     let hist = load_hist()?;
+    // 修復時同 verify_inner，只對照本批之前的 index 歷史，
+    // 避免把下游已推進的狀態誤同步回本批 delta。
+    let hist = if repair {
+        hist_before(hist, start)
+    } else {
+        hist
+    };
     let hist_last = last_of(&hist);
     // 既有實體類別漂移時還原類別、名稱與別名。
     for x in &mut delta {
@@ -1362,9 +1379,10 @@ pub fn verify(
     selfcheck: bool,
     fix: bool,
     publish: bool,
+    repair: bool,
     ack: &[String],
 ) -> Result<()> {
-    match verify_inner(batch, fix || selfcheck, publish, ack) {
+    match verify_inner(batch, fix || selfcheck, publish, repair, ack) {
         Err(err) => {
             let message = format!("{err:#}");
             if message.contains("引文無法唯一定位") || message.contains("省略號不完整")
@@ -1392,17 +1410,28 @@ fn record_quote_failure(batch: usize) {
     let _ = schema::write("progress.json", &schema::dump_typed(&progress));
 }
 
-fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Result<()> {
+fn verify_inner(
+    batch: usize,
+    fix: bool,
+    publish: bool,
+    repair: bool,
+    ack: &[String],
+) -> Result<()> {
     let mut progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let next_ok = batch >= 1
         && batch <= manifest.batches.len()
         && (1..batch).all(|j| progress.l1_status(j as u64) == Some(BatchStatus::Verified))
         // 缺狀態視為 pending，與 orchestrate 派發判定一致，避免派了卻驗不了。
-        && matches!(
-            progress.l1_status(batch as u64),
-            None | Some(BatchStatus::Pending)
-        );
+        && if repair {
+            // 定點修復只適用已驗收批次，pending 批次走一般發布。
+            progress.l1_status(batch as u64) == Some(BatchStatus::Verified)
+        } else {
+            matches!(
+                progress.l1_status(batch as u64),
+                None | Some(BatchStatus::Pending)
+            )
+        };
     schema::check(next_ok, "非下一批")?;
     let b = manifest.batches[batch - 1].clone();
     let start = b.start as i64;
@@ -1413,7 +1442,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let story = crate::entries::story_chapters(&manifest, start, end);
     crate::entries::assemble_required(batch, start, end, &text_batch, &story)?;
     if fix || publish {
-        fix_staging(batch)?;
+        fix_staging(batch, repair)?;
     }
     let raw = schema::original(&manifest)?;
     let key = format!("L1_batch_{batch:03}.md");
@@ -1421,6 +1450,11 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let mut state = schema::read("staging/rolling_state.next.md")?;
     let mut delta = schema::rows("staging/index_delta.jsonl")?;
     let hist = load_hist()?;
+    let hist = if repair {
+        hist_before(hist, start)
+    } else {
+        hist
+    };
     // exits 死亡與永久退場在 schema 檢查前自動同步 delta。
     // plain verify 與 selfcheck、fix、publish 走同一條聯動路徑，
     // 缺紀錄補入，章號不一致以 exits 為準對齊，逐項印 FIX。
@@ -1471,8 +1505,14 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     }
     let last = delta_schema(&delta, &b, &hist)?;
     let hist_last = last_of(&hist);
-    let old = state_ids(&schema::read("state/rolling_state.md")?, &hist_last)?;
-    state_ids(&state, &last)?;
+    let next_ids = state_ids(&state, &last)?;
+    // 修復時現行 rolling state 已是下游批次的狀態，不能拿來當
+    // 本批的舊狀態對照，改以本批 state.next 的 ID 集為候選基準。
+    let old = if repair {
+        next_ids
+    } else {
+        state_ids(&schema::read("state/rolling_state.md")?, &hist_last)?
+    };
     let report_lines: Vec<&str> = report.lines().collect();
     let title_prefix = format!("### [Batch {batch:03} | Ch. {start} - {end} | ");
     let title_ok = report_lines.first().is_some_and(|line| {
@@ -1736,14 +1776,23 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
             ack_set == warning_set,
             format!("需確認 WARNING ID：{}", warnings.join(" ")),
         )?;
-        progress.appearances = Some(appearances);
-        progress
-            .warnings
-            .get_or_insert_with(BTreeMap::new)
-            .insert(batch.to_string(), warnings.clone());
-        publish_batch(
-            &manifest, &progress, batch, &checked, &state, &delta, &found,
-        )?;
+        if repair {
+            // 定點修復只替換切片。delta、引文、recap 與 rolling state
+            // 已在首次發布寫入且下游批次已在其上推進，重複追加會造成
+            // index 重複與 state 倒退。progress 保持 verified 不變。
+            let mut changes: BTreeMap<String, String> = BTreeMap::new();
+            changes.insert(format!("accepted/L1_slices/{key}"), checked.clone());
+            schema::publish(&mut changes, &progress)?;
+        } else {
+            progress.appearances = Some(appearances);
+            progress
+                .warnings
+                .get_or_insert_with(BTreeMap::new)
+                .insert(batch.to_string(), warnings.clone());
+            publish_batch(
+                &manifest, &progress, batch, &checked, &state, &delta, &found,
+            )?;
+        }
     }
     println!(
         "{} {batch} {} quotes delta {} entities {} threads {}",
@@ -1775,6 +1824,28 @@ mod tests {
         format!(
             "### [Batch 001 | Ch. 1 - 16 | 測試]\n- **表層劇情骨架**：[FACT] 事件\n- **關鍵原文引證**：\n  - 「風起了……」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n{second}\n- **疑點與反證**：無\n"
         )
+    }
+
+    #[test]
+    fn hist_before_keeps_only_records_before_batch_start() {
+        let record = |chapter: u64| {
+            IndexRecord::Entity(EntityRecord {
+                record_type: "entity".to_string(),
+                id: "E001".to_string(),
+                name: "方明".to_string(),
+                aliases: vec![],
+                category: "character".to_string(),
+                status: "active".to_string(),
+                chapter,
+                note: "登場".to_string(),
+                valid_from: None,
+                valid_to: None,
+                extra: BTreeMap::new(),
+            })
+        };
+        let kept = hist_before(vec![record(4), record(5), record(64)], 5);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].chapter(), 4);
     }
 
     #[test]

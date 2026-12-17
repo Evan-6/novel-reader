@@ -35,6 +35,12 @@ novel-reader verify 1 --fix --publish
 novel-reader orchestrate
 ```
 
+已驗收批次的切片需要補記時，修正該批條目檔後用定點修復，只替換切片，不重複追加 index、recap 與 rolling state：
+
+```bash
+novel-reader verify 1 --repair --publish
+```
+
 L1 全部驗收後產摘要，預設每 20000 漢字原文一段 500 字：
 
 ```bash

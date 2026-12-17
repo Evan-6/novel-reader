@@ -140,7 +140,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 ### 5.4 驗證與品管
 
-命令：`novel-reader verify [--batch <N> | <N>] [--selfcheck] [--fix] [--ack <REASON>]`。批號同時支援位置參數與 `--batch` 兩種寫法，兩者都給時以 `--batch` 為準。
+命令：`novel-reader verify [--batch <N> | <N>] [--selfcheck] [--fix] [--publish] [--repair] [--ack <ID>]`。批號同時支援位置參數與 `--batch` 兩種寫法，兩者都給時以 `--batch` 為準。
 
 雙層品管：
 
@@ -161,7 +161,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 - 切片固定一節「本批退場與去向」，逐人一行，含實體 ID、章號、類型。類型 enum 包含 `死亡`、`退場`、`去向決定`、`重傷`。沒有退場明寫「無」。
 - `verify` 檢查該節存在、每行有合法實體 ID 與章號、ID 存在於 index 或本批 delta。
 - 連動 index delta 收歸程式：entries 組裝與 verify 時，該節列出的 `死亡` 自動同步 delta `dead` 紀錄，永久 `退場` 自動同步 `inactive` 或既有 `dead` 紀錄。缺對應紀錄時程式自動補一筆並印 `FIX`，名稱、別名與類別優先沿用本批 delta 同 ID 紀錄，其次 index 最新紀錄，最後用 exits 點名建卡。已有對應紀錄但章號不一致時以 exits 為準自動對齊章號並印 `FIX`，閱讀者寫的 `note` 與其他欄位保留。先做同章精確配對再處理缺漏與對齊，同 ID 同批死亡、再生、再死亡各配一筆，補入後依章號排序，後續 `active` 紀錄照常保留。同步結果回寫條目檔與 staging delta，冪等不重複補。真正無法修復者才報錯，例如退場 ID 不存在且非死亡或永久退場、缺名稱可建卡，錯誤訊息給具體指示。驗證時接受「離開舞臺」與「離開舞台」。Prompt 模板告訴閱讀者聯動由程式同步，只需判斷誰死亡或永久退場，`delta` 只寫想補的 `note`。`重傷` 與 `去向決定` 仍應優先更新 `delta.note`，避免記憶包狀態過時。
-- 已發布切片不回溯驗證，只驗新批。
+- 已發布切片一般不回溯驗證，只驗新批。已驗收批次發現切片缺漏時用定點修復：先修正該批條目檔，再跑 `novel-reader verify <N> --repair --publish`。`--repair` 只適用已 verified 的批次，驗證對照基準截回本批起始章之前的 index 歷史，重現首次發布時的脈絡，不拿下游已推進的狀態誤判本批 delta 與提及。發布只替換 `accepted/L1_slices/L1_batch_XXX.md`，不追加 index、引文、recap 與 rolling state，progress 保持 verified 不變，可重複執行且結果冪等。警告仍須以 `--ack` 全數確認。pending 批次不得用 `--repair`，走一般發布。
 
 ### 5.6 recap 使用規範
 
