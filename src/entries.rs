@@ -61,6 +61,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// 與本批主線無直接因果連結的孤立片段，序章、間章、換視角斷章等。
+/// 章節覆蓋門檻下，每章不是進骨架就是在此留一筆事件描述，
+/// 不得靜默蒸發。描述由下游素材包組裝器讀入，見 summary evidence。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlinkedFragment {
+    pub chapter: i64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateEntry {
@@ -102,6 +112,8 @@ pub struct L1Entries {
     pub mirror: String,
     pub callback: String,
     pub quotes: Vec<QuoteEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked_fragments: Vec<UnlinkedFragment>,
     #[serde(default)]
     pub exits: Vec<ExitEntry>,
     pub doubts: String,
@@ -194,6 +206,48 @@ fn valid_id(id: &str, prefix: char) -> bool {
     id.starts_with(prefix) && id.len() > 3 && id[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+/// 骨架句末章號引註涵蓋的章號範圍。只認（Ch. N）與（Ch. N-M）
+/// 兩種標記，與摘要引註格式一致，不猜其他寫法。
+fn skeleton_chapter_ranges(skeleton: &str) -> Vec<(i64, i64)> {
+    let mut ranges = Vec::new();
+    let mut rest = skeleton;
+    while let Some(pos) = rest.find("Ch.") {
+        rest = &rest[pos + 3..];
+        let rest_trimmed = rest.trim_start();
+        let digits: String = rest_trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(first) = digits.parse::<i64>() else {
+            continue;
+        };
+        let after = rest_trimmed[digits.len()..].trim_start();
+        let mut last = first;
+        if let Some(tail) = after.strip_prefix(['-', '–', '—']) {
+            let tail = tail.trim_start();
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(value) = digits.parse::<i64>() {
+                last = value;
+            }
+        }
+        if first >= 1 && last >= first {
+            ranges.push((first, last));
+        }
+    }
+    ranges
+}
+
+/// 本批正文章號清單，覆蓋門檻只算正文，非正文章不要求骨架。
+pub fn story_chapters(manifest: &schema::Manifest, start: i64, end: i64) -> Vec<i64> {
+    manifest
+        .chapters
+        .iter()
+        .enumerate()
+        .filter(|(index, chapter)| chapter.story && (start..=end).contains(&(*index as i64 + 1)))
+        .map(|(index, _)| index as i64 + 1)
+        .collect()
+}
+
 /// 條目正規化與源頭驗證。字形先轉正體再檢查，簡繁混雜在此收斂。
 /// 所有問題一次列齊，子代理一輪改完，不逐項往返。
 pub fn validate_and_normalize(
@@ -202,6 +256,7 @@ pub fn validate_and_normalize(
     start: i64,
     end: i64,
     batch_text: &str,
+    story_chapters: &[i64],
 ) -> Result<()> {
     let mut errors: Vec<String> = Vec::new();
     if entries.batch != batch {
@@ -286,6 +341,66 @@ pub fn validate_and_normalize(
         batch_text,
         &mut errors,
     );
+
+    // 章節級覆蓋門檻：本批每個正文章節至少對應一條骨架事件，
+    // 或一筆 unlinked_fragment。孤立序章、間章、換視角斷章與主線
+    // 無因果連結，最容易被抽取靜默吞掉，下游摘要又禁止憑先驗補寫，
+    // 缺口必須在 L1 源頭擋下。只做章節級，不掃場景分隔符。
+    let mut covered: BTreeSet<i64> = BTreeSet::new();
+    for (a, b) in skeleton_chapter_ranges(&entries.skeleton) {
+        covered.extend(a..=b);
+    }
+    let mut fragment_chapters: BTreeSet<i64> = BTreeSet::new();
+    for (idx, fragment) in entries.unlinked_fragments.iter_mut().enumerate() {
+        let field = format!("unlinked_fragments[{}]", idx + 1);
+        fragment.text = line(&fragment.text);
+        if !(start..=end).contains(&fragment.chapter) {
+            errors.push(format!(
+                "{field} chapter {} 超出本批 Ch. {start} - {end}",
+                fragment.chapter
+            ));
+        }
+        if !fragment_chapters.insert(fragment.chapter) {
+            errors.push(format!(
+                "{field} chapter {} 重複，同章孤立片段合併為一筆",
+                fragment.chapter
+            ));
+        }
+        let hanzi = text::hanzi_count(&fragment.text);
+        if hanzi < 8 {
+            errors.push(format!(
+                "{field} text 僅 {hanzi} 漢字，須寫一到兩句事件描述，空殼佔位不通過"
+            ));
+        }
+        if hanzi > 120 {
+            errors.push(format!(
+                "{field} text {hanzi} 漢字，超過上限 120，孤立片段只記事件本身"
+            ));
+        }
+        check_foreign(
+            &format!("{field}.text"),
+            &fragment.text,
+            batch_text,
+            &mut errors,
+        );
+        covered.insert(fragment.chapter);
+    }
+    let expected: Vec<i64> = if story_chapters.is_empty() {
+        (start..=end).collect()
+    } else {
+        story_chapters.to_vec()
+    };
+    let uncovered: Vec<String> = expected
+        .iter()
+        .filter(|chapter| !covered.contains(chapter))
+        .map(|chapter| format!("Ch. {chapter}"))
+        .collect();
+    if !uncovered.is_empty() {
+        errors.push(format!(
+            "章節覆蓋缺口，{} 無骨架事件也無 unlinked_fragment。逐章補骨架事件並標章號，或在 unlinked_fragments 留一到兩句事件描述，不得靜默漏章",
+            uncovered.join("、")
+        ));
+    }
 
     if !(3..=8).contains(&entries.quotes.len()) {
         errors.push(format!(
@@ -531,6 +646,14 @@ pub fn render_slice(entries: &L1Entries, batch: usize, start: i64, end: i64) -> 
             ));
         }
     }
+    if entries.unlinked_fragments.is_empty() {
+        out.push_str("- **孤立片段**：無\n");
+    } else {
+        out.push_str("- **孤立片段**：\n");
+        for fragment in &entries.unlinked_fragments {
+            out.push_str(&format!("  - Ch. {} {}\n", fragment.chapter, fragment.text));
+        }
+    }
     out.push_str(&format!("- **疑點與反證**：{}\n", entries.doubts));
     out
 }
@@ -558,7 +681,13 @@ pub fn render_state(state: &StateEntries) -> String {
 
 /// 讀條目、驗證正規化、組裝三個候選檔並回寫正規化後條目。
 /// 條目檔是唯一真相來源，組裝產物被手改也會在下次 verify 被覆寫。
-pub fn assemble(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<Vec<String>> {
+pub fn assemble(
+    batch: usize,
+    start: i64,
+    end: i64,
+    batch_text: &str,
+    story_chapters: &[i64],
+) -> Result<Vec<String>> {
     let path = entries_path(batch);
     let raw = schema::read(&path)?;
     let mut entries: L1Entries = serde_json::from_str(&raw).with_context(|| {
@@ -566,7 +695,7 @@ format!(
 "{path} 不是合法條目 JSON，請依 prompts/L1_subagent_prompt.md 的條目結構修正欄位名與型別"
 )
 })?;
-    validate_and_normalize(&mut entries, batch, start, end, batch_text)?;
+    validate_and_normalize(&mut entries, batch, start, end, batch_text, story_chapters)?;
     let mut delta = entries.delta.clone();
     let mut delta_fixes = verify::normalize_delta(&mut delta);
     // exits 死亡與永久退場自動同步 delta，缺紀錄補入，章號不一致對齊。
@@ -606,14 +735,20 @@ format!(
 }
 
 /// verify 入口整合：條目是唯一提交來源，缺條目直接報錯。
-pub fn assemble_required(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<()> {
+pub fn assemble_required(
+    batch: usize,
+    start: i64,
+    end: i64,
+    batch_text: &str,
+    story_chapters: &[i64],
+) -> Result<()> {
     if !entries_exist(batch) {
         bail!(
             "缺條目檔 {}。staging MD 候選不支援，請改交條目後重跑",
             entries_path(batch)
         );
     }
-    for fix in assemble(batch, start, end, batch_text)? {
+    for fix in assemble(batch, start, end, batch_text, story_chapters)? {
         println!("FIX {fix}");
     }
     Ok(())
@@ -659,7 +794,7 @@ mod tests {
     #[test]
     fn assemble_renders_fixed_template_and_traditional() {
         let mut entries = sample();
-        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap();
+        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap();
         let slice = render_slice(&entries, 1, 1, 3);
         let lines: Vec<&str> = slice.lines().collect();
         assert_eq!(lines[0], "### [Batch 001 | Ch. 1 - 3 | 風起離別]");
@@ -692,7 +827,7 @@ mod tests {
     fn skeleton_over_limit_errors_without_truncation() {
         let mut entries = sample();
         entries.skeleton = "字".repeat(251);
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("超過本批上限 250"), "{message}");
         assert!(message.contains("不會截斷"), "{message}");
@@ -716,7 +851,7 @@ mod tests {
     fn foreign_tokens_rejected_but_original_proper_name_allowed() {
         let mut entries = sample();
         entries.skeleton = "瘟疫 plague 蔓延，Paths 分岔，Upper清觀失守（Ch. 1）。".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("plague"), "{message}");
         assert!(message.contains("Paths"), "{message}");
@@ -724,7 +859,35 @@ mod tests {
         // 原文實際出現的專名與證據標籤放行。
         let mut entries = sample();
         entries.skeleton = "[FACT] Alice 入城（Ch. 1）。".to_string();
-        validate_and_normalize(&mut entries, 1, 1, 3, "Alice 入城。").unwrap();
+        validate_and_normalize(&mut entries, 1, 1, 3, "Alice 入城。", &[1]).unwrap();
+    }
+
+    #[test]
+    fn chapter_coverage_gate_requires_skeleton_or_fragment() {
+        // 骨架只涵蓋 Ch. 1-2，Ch. 3 靜默漏章被擋。
+        let mut entries = sample();
+        entries.skeleton = "旅人啟程遠行（Ch. 1-2）。".to_string();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("Ch. 3"), "{err:#}");
+        // unlinked_fragment 補上孤立章，通過且進切片孤立片段節。
+        entries.unlinked_fragments = vec![UnlinkedFragment {
+            chapter: 3,
+            text: "遠方山村夜裡燃起烽火，守夜人敲鐘示警".to_string(),
+        }];
+        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap();
+        let slice = render_slice(&entries, 1, 1, 3);
+        assert!(
+            slice.contains("- **孤立片段**：\n  - Ch. 3 遠方山村夜裡燃起烽火"),
+            "{slice}"
+        );
+        // 空殼佔位不通過。
+        entries.unlinked_fragments[0].text = "有事".to_string();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("空殼"), "{err:#}");
+        // 非正文章不在覆蓋清單內，不要求骨架。
+        let mut entries = sample();
+        entries.skeleton = "旅人啟程遠行（Ch. 1-2）。".to_string();
+        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[1, 2]).unwrap();
     }
 
     #[test]
@@ -736,7 +899,7 @@ mod tests {
         let mut entries = sample();
         entries.quotes[0].context = "一般".to_string();
         entries.exits[0].kind = "消失".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
+        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("context"), "{message}");
         assert!(message.contains("kind"), "{message}");

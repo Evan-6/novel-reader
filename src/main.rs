@@ -318,9 +318,14 @@ fn run(cli: Cli) -> Result<i32> {
                 .get(batch.wrapping_sub(1))
                 .ok_or_else(|| anyhow::anyhow!("批號 {batch} 不存在"))?;
             let batch_text = schema::batch_text(record)?;
-            for fix in
-                entries::assemble(batch, record.start as i64, record.end as i64, &batch_text)?
-            {
+            let story = entries::story_chapters(&manifest, record.start as i64, record.end as i64);
+            for fix in entries::assemble(
+                batch,
+                record.start as i64,
+                record.end as i64,
+                &batch_text,
+                &story,
+            )? {
                 println!("FIX {fix}");
             }
         }

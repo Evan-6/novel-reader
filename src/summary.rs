@@ -18,6 +18,20 @@ use evidence::material_sentences;
 pub const PLAN: &str = "staging/summary_plan.json";
 pub const SUMMARY: &str = "accepted/summary.md";
 
+/// 句末章號引註，驗證態專用標記。格式如（Ch. 12）。或（Ch. 12-13）。
+fn citation() -> &'static Regex {
+    static CITATION: OnceLock<Regex> = OnceLock::new();
+    CITATION.get_or_init(|| {
+        Regex::new(r"[（(]Ch\.\s*(\d+)(?:\s*[-–—]\s*(\d+))?[）)]").expect("引註 regex 錯誤")
+    })
+}
+
+/// 剝除章號引註。引註是驗證層的溯源標記，不是敘事內容，
+/// 相似度比對前必須先剝，否則 Ch 與章號數字進 bigram 污染分數。
+fn strip_citations(text: &str) -> String {
+    citation().replace_all(text, "").into_owned()
+}
+
 fn heading() -> &'static Regex {
     static HEADING: OnceLock<Regex> = OnceLock::new();
     HEADING.get_or_init(|| {
@@ -215,6 +229,7 @@ fn parse_segments(content: &str) -> Vec<ParsedSegment> {
 /// 去重比對單位，子句去除標點後至少 12 字。
 /// 門檻經實例校準，短子句與人名重複不誤殺，長子句高度重疊才報。
 fn clauses(body: &str) -> Vec<String> {
+    let body = strip_citations(body);
     body.split(['。', '！', '？', '；', '，', '、', '：', '\n'])
         .map(|part| {
             part.chars()
@@ -231,6 +246,7 @@ fn clauses(body: &str) -> Vec<String> {
 }
 
 fn bigram_dice(a: &str, b: &str) -> f64 {
+    let (a, b) = (strip_citations(a), strip_citations(b));
     let grams = |s: &str| -> HashSet<(char, char)> {
         let chars: Vec<char> = s
             .chars()
@@ -238,7 +254,7 @@ fn bigram_dice(a: &str, b: &str) -> f64 {
             .collect();
         chars.windows(2).map(|w| (w[0], w[1])).collect()
     };
-    let (ga, gb) = (grams(a), grams(b));
+    let (ga, gb) = (grams(&a), grams(&b));
     if ga.is_empty() || gb.is_empty() {
         return 0.0;
     }
@@ -315,11 +331,15 @@ fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     let mut found = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         for pair in sentences(&segment.body).0.windows(2) {
-            if pair.iter().any(|s| text::hanzi_count(s) < 8) {
+            if pair
+                .iter()
+                .any(|s| text::hanzi_count(&strip_citations(s)) < 8)
+            {
                 continue;
             }
             let grams = |s: &str| -> HashSet<(char, char)> {
-                let chars: Vec<char> = s
+                let stripped = strip_citations(s);
+                let chars: Vec<char> = stripped
                     .chars()
                     .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
                     .collect();
@@ -353,7 +373,8 @@ fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
 /// 語意換說法而字面重疊低的回音仍靠審核，程式只警告不判不合格。
 fn intra_sentence_echo_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     let normalize = |s: &str| -> String {
-        s.chars()
+        strip_citations(s)
+            .chars()
             .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
             .collect()
     };
@@ -1104,7 +1125,7 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
             String::new()
         } else {
             format!(
-                "\n素材缺口警告，本段 {} 無骨架或引證覆蓋，寫手不得憑先驗知識補寫，回報調度者回查 L1 切片。\n",
+                "\n素材缺口警告，本段 {} 無骨架或引證覆蓋，寫手不得憑先驗知識補寫，回報調度者做 L1 定點修復補抽該章進切片，原文不得直進素材包。\n",
                 uncovered.join("、")
             )
         };
@@ -1164,6 +1185,126 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
     validate(&data, &content, &evidence)
 }
 
+/// 引註驗證。帶引註的文件是驗證態，每句必須以句末章號引註結尾，
+/// 引註章號須落在本段範圍內。完全無引註的是交付態，assemble 已把
+/// 引註剝離成 sidecar，跳過引註檢查。兩態混雜時缺引註的句子報錯。
+/// 回傳是否合格與是否為驗證態。
+fn citation_issues(parsed: &[ParsedSegment]) -> (Vec<String>, bool) {
+    let annotated = parsed
+        .iter()
+        .any(|segment| citation().is_match(&segment.body));
+    if !annotated {
+        return (Vec::new(), false);
+    }
+    let mut issues = Vec::new();
+    for (index, segment) in parsed.iter().enumerate() {
+        for paragraph in segment.body.split("\n\n") {
+            let (units, _) = sentences(paragraph);
+            for unit in units {
+                let unit = unit.trim();
+                if unit.is_empty() {
+                    continue;
+                }
+                let caps: Vec<(u64, u64)> = citation()
+                    .captures_iter(unit)
+                    .filter_map(|cap| {
+                        let first: u64 = cap[1].parse().ok()?;
+                        let last: u64 = match cap.get(2) {
+                            Some(value) => value.as_str().parse().ok()?,
+                            None => first,
+                        };
+                        Some((first, last))
+                    })
+                    .collect();
+                if caps.is_empty() {
+                    issues.push(format!(
+                        "引註缺失 段 {} Ch. {}-{}「{}」驗證態每句須以（Ch. N）。結尾",
+                        index + 1,
+                        segment.start,
+                        segment.end,
+                        unit.chars().take(40).collect::<String>()
+                    ));
+                    continue;
+                }
+                // 引註須在句末，終止標點與右引號之前，句中引註不算溯源標記。
+                let tail = unit.trim_end_matches(['。', '！', '？', '!', '?', '」', '』']);
+                if !tail.ends_with('）') && !tail.ends_with(')') {
+                    issues.push(format!(
+                        "引註位置錯誤 段 {} Ch. {}-{}「{}」引註須在句末終止標點之前",
+                        index + 1,
+                        segment.start,
+                        segment.end,
+                        unit.chars().take(40).collect::<String>()
+                    ));
+                }
+                for (first, last) in caps {
+                    if first > last || first < segment.start || last > segment.end {
+                        issues.push(format!(
+                            "引註章號越界 段 {} Ch. {}-{} 引註 Ch. {first}-{last} 不在本段範圍內",
+                            index + 1,
+                            segment.start,
+                            segment.end
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (issues, true)
+}
+
+/// citations sidecar 路徑，與摘要同目錄同主名。
+fn citations_path(summary_path: &str) -> String {
+    match summary_path.strip_suffix(".md") {
+        Some(stem) => format!("{stem}.citations.json"),
+        None => format!("{summary_path}.citations.json"),
+    }
+}
+
+/// 由驗證態摘要抽引註對照表，段號、句序與章號對映，
+/// 句文為剝離引註後的交付態原句。
+fn citations_sidecar(parsed: &[ParsedSegment]) -> String {
+    let segments: Vec<serde_json::Value> = parsed
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let mut sentences_json = Vec::new();
+            for paragraph in segment.body.split("\n\n") {
+                let (units, _) = sentences(paragraph);
+                for unit in units {
+                    let unit = unit.trim();
+                    if unit.is_empty() {
+                        continue;
+                    }
+                    let cites: Vec<serde_json::Value> = citation()
+                        .captures_iter(unit)
+                        .filter_map(|cap| {
+                            let first: u64 = cap[1].parse().ok()?;
+                            let last: u64 = match cap.get(2) {
+                                Some(value) => value.as_str().parse().ok()?,
+                                None => first,
+                            };
+                            Some(serde_json::json!({"start": first, "end": last}))
+                        })
+                        .collect();
+                    sentences_json.push(serde_json::json!({
+                        "index": sentences_json.len() + 1,
+                        "citations": cites,
+                        "text": strip_citations(unit),
+                    }));
+                }
+            }
+            serde_json::json!({
+                "segment": index + 1,
+                "start": segment.start,
+                "end": segment.end,
+                "sentences": sentences_json,
+            })
+        })
+        .collect();
+    schema::dump(&serde_json::json!({"segments": segments}))
+}
+
 fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i32> {
     let content = content.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
@@ -1200,6 +1341,17 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
             segment.target_words,
             if good { "" } else { " 不合格" }
         );
+    }
+    // 引註先驗存在與章號範圍，相似度檢查在剝離引註後進行，
+    // 見 bigram_dice 與 adjacent_warnings 內部遮罩。
+    let (citation_errors, annotated) = citation_issues(&parsed);
+    if !citation_errors.is_empty() {
+        ok = false;
+        for issue in &citation_errors {
+            println!("{issue}");
+        }
+    } else if !annotated {
+        println!("交付態摘要無句末引註，跳過引註檢查，引註對照見 citations sidecar");
     }
     // 品質檢查，段內與跨段重複、譯名變體、轉換殘留。
     // 重複相似度 0.75 以上與譯名變體、轉換殘留為不合格，
@@ -1382,8 +1534,21 @@ fn publish_summary(data: &SummaryPlan, bodies: Vec<String>, path: &str) -> Resul
     let candidate = parts.join("\n\n") + "\n";
     let status = validate(data, &candidate, &evidence)?;
     if status == 0 {
-        schema::write(path, &candidate)?;
+        // 驗證態與交付態分離：staging 分段檔保留帶引註版供審核，
+        // 交付摘要剝除句末引註，引註對映另存 sidecar。
+        let parsed = parse_segments(&candidate);
+        let annotated = parsed
+            .iter()
+            .any(|segment| citation().is_match(&segment.body));
+        schema::write(path, &strip_citations(&candidate))?;
         println!("已寫入 {} 段摘要至 {path}", parts.len());
+        if annotated {
+            let sidecar = citations_path(path);
+            schema::write_document(&sidecar, &citations_sidecar(&parsed))?;
+            println!("引註對照表已寫入 {sidecar}，交付摘要不帶句末引註");
+        } else {
+            println!("輸入無引註，未更動既有 citations sidecar");
+        }
     } else {
         println!("摘要驗證失敗，未覆寫 {path}");
     }
@@ -1841,6 +2006,65 @@ mod tests {
         assert_eq!(evidence.future(3).next().unwrap().0, "真名");
         assert!(evidence.visible(6).is_empty());
         assert_eq!(evidence.visible(8)["E01"].name, "真名");
+    }
+
+    #[test]
+    fn citations_validated_stripped_and_sidecar_mapped() {
+        let annotated = parse_segments(
+            "## Ch. 1-2\n守衛封城，商隊被擋在城外（Ch. 1）。城主下令開倉放糧，民心暫穩（Ch. 2）。\n",
+        );
+        let (issues, is_annotated) = citation_issues(&annotated);
+        assert!(is_annotated && issues.is_empty(), "{issues:?}");
+        assert_eq!(
+            strip_citations(&annotated[0].body),
+            "守衛封城，商隊被擋在城外。城主下令開倉放糧，民心暫穩。"
+        );
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&citations_sidecar(&annotated)).unwrap();
+        assert_eq!(sidecar["segments"][0]["sentences"][1]["index"], 2);
+        assert_eq!(
+            sidecar["segments"][0]["sentences"][1]["citations"][0]["start"],
+            2
+        );
+        assert_eq!(
+            sidecar["segments"][0]["sentences"][1]["text"],
+            "城主下令開倉放糧，民心暫穩。"
+        );
+        assert_eq!(
+            citations_path("accepted/summary.md"),
+            "accepted/summary.citations.json"
+        );
+        // 混雜態缺引註與章號越界都報錯，交付態全無引註跳過。
+        let mixed =
+            parse_segments("## Ch. 1-2\n守衛封城，商隊被擋在城外（Ch. 1）。城主下令開倉放糧。\n");
+        assert_eq!(citation_issues(&mixed).0.len(), 1);
+        let out_of_range = parse_segments("## Ch. 1-2\n守衛封城（Ch. 9）。\n");
+        assert!(citation_issues(&out_of_range).0[0].contains("越界"));
+        let clean = parse_segments("## Ch. 1-2\n守衛封城，商隊被擋在城外。\n");
+        assert_eq!(citation_issues(&clean), (Vec::new(), false));
+    }
+
+    #[test]
+    fn citation_noise_does_not_inflate_adjacent_warnings() {
+        // 正常推進的相鄰句只共享引註標記，剝離後不警告。
+        let normal = parse_segments(
+            "## Ch. 1-1\n守衛封城，商隊被擋在城外等候盤查（Ch. 1）。城主下令開倉放糧，民心暫時安定下來（Ch. 1）。\n",
+        );
+        assert!(adjacent_warnings(&normal).is_empty());
+        // 真墊話帶引註仍抓得到，遮罩不放過複述。
+        let padded = parse_segments(
+            "## Ch. 1-1\n隊長勸她接受同行者幫忙，認為對方沒有惡意（Ch. 1）。她原本不願牽連陌生人，是隊長說對方沒有惡意，她才接受協助（Ch. 1）。\n",
+        );
+        assert_eq!(adjacent_warnings(&padded).len(), 1);
+    }
+
+    #[test]
+    fn unlinked_fragment_enters_material() {
+        let slice = "- **表層劇情骨架**：[FACT] 守衛封城（Ch. 1）。\n- **孤立片段**：\n  - Ch. 2 遠方山村夜裡燃起烽火，守夜人敲鐘示警\n- **疑點與反證**：無\n";
+        let items = material_sentences(slice);
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[1].start, items[1].end), (2, 2));
+        assert!(items[1].text.contains("烽火"));
     }
 
     #[test]

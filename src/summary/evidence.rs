@@ -80,7 +80,7 @@ pub(super) fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
         } else if line.starts_with('#') {
             section = "";
         } else if let Some(item) = line.strip_prefix("- ")
-            && matches!(section, "關鍵原文引證" | "本批退場與去向")
+            && matches!(section, "關鍵原文引證" | "本批退場與去向" | "孤立片段")
             && let Some(sentence) = tagged(item, false)
         {
             out.push(sentence);

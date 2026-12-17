@@ -71,7 +71,8 @@ fn stage_batch(book: &Path, batch: usize, start: usize, end: usize) {
     let entries = serde_json::json!({
         "batch": batch,
         "title": "測試",
-        "skeleton": format!("[FACT] 起風（Ch. {start}）。回家（Ch. {}）。燈亮（Ch. {end}）。",(start+end)/2),
+        // 章節覆蓋門檻要求每章有骨架事件，fixture 以範圍標記補齊。
+        "skeleton": format!("[FACT] 起風（Ch. {start}）。回家（Ch. {}）。燈亮（Ch. {end}）。事件推進（Ch. {start}-{end}）。",(start+end)/2),
         "breakpoint": "無",
         "motif": "無",
         "mirror": "對照",
@@ -335,10 +336,12 @@ fn summary_assemble_normalizes_segments() {
 }
 
 fn stage_entries(book: &Path, skeleton: &str) {
+    // 補齊章節覆蓋，fixture 批次為 Ch. 1-17，測試焦點不在覆蓋門檻。
+    let skeleton = format!("{skeleton}事件推進（Ch. 1-17）。");
     let entries = serde_json::json!({
         "batch": 1,
         "title": "风起测试",
-        "skeleton": skeleton,
+        "skeleton": skeleton.as_str(),
         "breakpoint": "无",
         "motif": "风由起转为灯亮，靠夜幕转。",
         "mirror": "方明入城对小方等待。",

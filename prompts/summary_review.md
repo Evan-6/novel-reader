@@ -4,7 +4,7 @@
 
 ## 一、素材與邊界
 
-1. 先讀 staging/summary_plan.json 與 accepted/summary.md，確認段號、章號範圍與目標字數。素材包不存在時先執行 `novel-reader summary material`。
+1. 先讀 staging/summary_plan.json 與 staging/summary_segments/ 帶引註分段檔，確認段號、章號範圍與目標字數。accepted/summary.md 是剝除引註的交付態，引註對映在 accepted/summary.citations.json，審核以 staging 驗證態為準。素材包不存在時先執行 `novel-reader summary material`。
 2. 證據只用該段的 staging/summary_material/segment_NNN.md 素材包，素材包只含該段章號範圍骨架、引證、退場與該時點有效實體。禁止直接讀切片、recap 與 index 全量查證，後文紀錄會污染審核基準。不用先驗知識補劇情，不把後文揭露倒灌到當段。
 3. 素材包沒有寫的內容不要要求補入。未揭動機、身分與規則只能指出摘要是否誤寫成已揭，不能要求寫手猜答案。段內出現素材包未提名的實體或未出現的機制詞，列為時序修訂點，要求改寫為未明或附當章提名證據。
 

@@ -28,6 +28,8 @@ pub const FIELDS: [&str; 7] = [
     "疑點與反證",
 ];
 const EXIT_FIELD: &str = "本批退場與去向";
+/// 孤立片段同退場節，屬固定七欄外的附加節，至多一節。
+const UNLINKED_FIELD: &str = "孤立片段";
 
 fn quote_re() -> Regex {
     Regex::new(
@@ -1408,7 +1410,8 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let text_batch = schema::batch_text(&b)?;
     // 條目是唯一提交來源：先驗證組裝三個候選檔，再進驗證。
     // 引文逐字比對在組裝正規化之後做，簡體引文先轉正體與原文對齊。
-    crate::entries::assemble_required(batch, start, end, &text_batch)?;
+    let story = crate::entries::story_chapters(&manifest, start, end);
+    crate::entries::assemble_required(batch, start, end, &text_batch, &story)?;
     if fix || publish {
         fix_staging(batch)?;
     }
@@ -1482,17 +1485,17 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
         .captures_iter(&report)
         .map(|c| c[1].to_string())
         .collect();
-    let exit_field_count = field_names
-        .iter()
-        .filter(|f| f.as_str() == EXIT_FIELD)
-        .count();
+    let extra_field_count = |name: &str| field_names.iter().filter(|f| f.as_str() == name).count();
     let base_fields: Vec<&str> = field_names
         .iter()
         .map(String::as_str)
-        .filter(|f| *f != EXIT_FIELD)
+        .filter(|f| *f != EXIT_FIELD && *f != UNLINKED_FIELD)
         .collect();
     schema::check(base_fields == FIELDS, "報告欄位不符")?;
-    schema::check(exit_field_count <= 1, "報告欄位不符")?;
+    schema::check(
+        extra_field_count(EXIT_FIELD) <= 1 && extra_field_count(UNLINKED_FIELD) <= 1,
+        "報告欄位不符",
+    )?;
     let head_ok = report_lines.len() >= 3
         && report_lines[1].starts_with(&format!("- **{}**：", FIELDS[0]))
         && report_lines[2].starts_with(&format!("- **{}**：", FIELDS[1]));
