@@ -1,6 +1,6 @@
 # novel-reader 框架規格（Rust 版）
 
-版本基準：Rust 重寫版規格（對齊原 Python 版 commit `8414305` 並納入 5.4／5.5 與跨模組對齊）。本文件是完整規格，README 是使用說明，RESUME 是續讀入口，SKILL 是調度操作流程，三者與本規格衝突時以本規格為準並應修正文件。
+本文件是完整規格，README 是使用說明，RESUME 是續讀入口，SKILL 是調度操作流程，三者與本規格衝突時以本規格為準並應修正文件。
 
 ## 1. 定位與取捨
 
@@ -77,7 +77,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 - `progress.json` 是唯一進度依據。批次狀態只有 `pending` 與 `verified`（強型別 enum），已驗收不可回退。
 - `index/*.jsonl` 是 append-only 事件紀錄。實體與伏筆的最新狀態取最後一筆，不修改歷史紀錄；所有讀寫皆透過 `serde_json` 強型別反序列化驗證。
-- 實體與伏筆紀錄含時序欄位 `valid_from` 與 `valid_to`，皆為可選章號。publish 寫入 index 時，缺 `valid_from` 自動填該筆 `chapter`，`valid_to` 不填，因為下一筆紀錄尚未出現，留待查詢推導或回填腳本處理。舊 index 無此二欄位可直接讀取，判定時 `valid_from` 缺值退回 `chapter`，`valid_to` 缺值視為尚未結束。
+- 實體與伏筆紀錄含時序欄位 `valid_from` 與 `valid_to`，皆為可選章號。publish 寫入 index 時，缺 `valid_from` 自動填該筆 `chapter`，`valid_to` 不填，因為下一筆紀錄尚未出現，留待查詢推導或回填腳本處理。判定時 `valid_from` 缺值退回 `chapter`，`valid_to` 缺值視為尚未結束。
 - `staging/` 是候選區。未經驗證發布的內容不算產出，重跑可覆蓋。
 - 章號一律指輸入順序的規範章號（`u32`，1-based）。來源重號、缺號、宣傳章造成的偏移記錄在 `source_report.json`，不自行補寫缺失內容。
 - 狀態與索引寫入一律採**原子寫入（write temp + rename）**，避免中斷造成 JSON 損毀。
@@ -120,9 +120,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 骨架歸因紀律：每句只寫一個事件並標章號範圍，禁止跨事件合併主語，禁止把不同對象的行動壓成一句。
 
-條目契約：`staging/L1_batch_XXX.entries.json` 欄位為 batch、title、skeleton、breakpoint、motif、mirror、callback、quotes（text、chapter、speaker、context、purpose）、exits（id、name、chapter、kind、permanent、leave_stage）、doubts、state（meta、recap、motifs、active、threads）、delta（既有紀錄結構陣列）。未知欄位與缺欄位直接報錯。組裝前先 s2tw 正規化並回寫條目，簡繁混雜在此收斂。源頭驗證一次列齊全部問題：骨架上限與批次原文漢字數連動，上限為批次漢字除以 160 夾在 250 到 450，短章網文批次約 4 萬字維持 250，長章書放大，派發 brief 寫明本批上限。其他敘述欄位上限 400 漢字，骨架上限放大時不低於骨架、title 上限 40 字、state 每項與 delta note 上限 40 字，超限報錯給具體指示，程式不截斷內容。分析文字混入非中文詞條報錯，例外只有證據標籤與模板詞、全大寫縮寫、本批原文實際出現的專名，框架不硬編碼題材詞彙。引文原句不做詞條檢查，只轉字形與批次原文逐字對齊。context、exits.kind、threads.status 為枚舉，值錯誤報錯。`novel-reader entries <N>` 可單獨組裝，`verify` 有條目時一律先組裝再驗證。組裝與 verify 時 exits 死亡與永久退場自動同步 delta，見 5.5。
-
-舊 MD 直寫處置：明確廢棄為提交路徑，prompt、派發 brief 與 orchestrate 只認條目。verify 無條目但有舊三檔時保留相容讀取並印 LEGACY 提示，僅供已在 staging 的舊候選續跑，避免在途批次被迫重寫。理由是雙軌提交會讓真相來源分裂，組裝產物與手寫 MD 互相覆寫，格式保證失效。相容讀取是單向的，舊候選發布後下一批即走條目，不留長期雙軌。
+條目契約：`staging/L1_batch_XXX.entries.json` 欄位為 batch、title、skeleton、breakpoint、motif、mirror、callback、quotes（text、chapter、speaker、context、purpose）、exits（id、name、chapter、kind、permanent、leave_stage）、doubts、state（meta、recap、motifs、active、threads）、delta（既有紀錄結構陣列）。未知欄位與缺欄位直接報錯。組裝前先 s2tw 正規化並回寫條目，簡繁混雜在此收斂。源頭驗證一次列齊全部問題：骨架上限與批次原文漢字數連動，上限為批次漢字除以 160 夾在 250 到 450，短章網文批次約 4 萬字維持 250，長章書放大，派發 brief 寫明本批上限。其他敘述欄位上限 400 漢字，骨架上限放大時不低於骨架、title 上限 40 字、state 每項與 delta note 上限 40 字，超限報錯給具體指示，程式不截斷內容。分析文字混入非中文詞條報錯，例外只有證據標籤與模板詞、全大寫縮寫、本批原文實際出現的專名，框架不硬編碼題材詞彙。引文原句不做詞條檢查，只轉字形與批次原文逐字對齊。context、exits.kind、threads.status 為枚舉，值錯誤報錯。`novel-reader entries <N>` 可單獨組裝，`verify` 一律先組裝條目再驗證。組裝與 verify 時 exits 死亡與永久退場自動同步 delta，見 5.5。
 
 ### 5.3 記憶分層
 
@@ -146,7 +144,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 雙層品管：
 
-- 機械層 `verify`：先驗條目並組裝三個候選檔，再驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。引文逐字比對在條目正規化與組裝之後做，子代理混入簡體字時引文先轉正體與批次原文對齊，不白白失敗退回。舊 MD 相容路徑下 `--selfcheck`、`--fix` 與發布前先把切片、rolling state 與 delta 跑 s2tw 與格式正規化並原地寫回。格式修復涵蓋全半形標點與引號、切片標題與節標題重建、節順序、引文行重建、退場節重建、章號寫法、state 標題與 ID 補零、delta 欄位順序與型別、狀態與類別同義詞、aliases 與 related_entities 去重排序、note 與 state 行超長截斷，修正逐項印 `FIX`。語意修復含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序、exits 死亡與永久退場自動同步 delta。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
+- 機械層 `verify`：只接受條目檔，先驗條目並組裝三個候選檔，再驗切片格式、引文座標與逐字命中、實體 ID 連貫、伏筆狀態與 index delta 一致性、關聯實體章號順序。缺條目檔直接報錯，staging MD 候選不支援。引文逐字比對在條目正規化與組裝之後做，子代理混入簡體字時引文先轉正體與批次原文對齊，不白白失敗退回。delta 正規化涵蓋欄位順序與型別、狀態與類別同義詞、aliases 與 related_entities 去重排序、note 超長截斷，修正逐項印 `FIX`。語意修復含實體類別與名稱漂移、伏筆狀態未同步、關聯章號順序、exits 死亡與永久退場自動同步 delta。無法自動修正時印出具體修正指示，含實體 ID、期望值、實際值與修正方向。
 - 警告層 `WARNING`：提及警告、同名新實體警告與去向決定離開舞台缺狀態更新警告由驗證者判斷，確認後以 `--ack` 發布。死亡與永久退場的 delta 聯動由程式自動同步，不產出漏更新警告。決裂、話別、託付必須補記才可確認。
 - 語意層 `novel-reader spotcheck`：固定種子（`StdRng::seed_from_u64`）deterministic 抽樣已驗收批次，產出複核包，複核子代理核對骨架與原文是否相符。抽樣結果可重現。
 - 子代理回報必須附 `verify` 原始輸出，調度者以 `verify` 輸出為準，不採信自報統計。`verify` 成功輸出含統計摘要供比對。
@@ -163,11 +161,11 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 - 切片固定一節「本批退場與去向」，逐人一行，含實體 ID、章號、類型。類型 enum 包含 `死亡`、`退場`、`去向決定`、`重傷`。沒有退場明寫「無」。
 - `verify` 檢查該節存在、每行有合法實體 ID 與章號、ID 存在於 index 或本批 delta。
 - 連動 index delta 收歸程式：entries 組裝與 verify 時，該節列出的 `死亡` 自動同步 delta `dead` 紀錄，永久 `退場` 自動同步 `inactive` 或既有 `dead` 紀錄。缺對應紀錄時程式自動補一筆並印 `FIX`，名稱、別名與類別優先沿用本批 delta 同 ID 紀錄，其次 index 最新紀錄，最後用 exits 點名建卡。已有對應紀錄但章號不一致時以 exits 為準自動對齊章號並印 `FIX`，閱讀者寫的 `note` 與其他欄位保留。先做同章精確配對再處理缺漏與對齊，同 ID 同批死亡、再生、再死亡各配一筆，補入後依章號排序，後續 `active` 紀錄照常保留。同步結果回寫條目檔與 staging delta，冪等不重複補。真正無法修復者才報錯，例如退場 ID 不存在且非死亡或永久退場、缺名稱可建卡，錯誤訊息給具體指示。契約詞「離開舞台」組裝與修復輸出統一用舞台，舞臺寫法輸入也認，s2tw 轉出的異體由程式收斂。Prompt 模板告訴閱讀者聯動由程式同步，只需判斷誰死亡或永久退場，`delta` 只寫想補的 `note`。`重傷` 與 `去向決定` 仍應優先更新 `delta.note`，避免記憶包狀態過時。
-- 舊切片不回溯驗證，只驗新批。
+- 已發布切片不回溯驗證，只驗新批。
 
 ### 5.6 recap 使用規範
 
-- 每批發布時把批號、章號範圍、標題與骨架追加到 `state/recap.md`，納入 publish transaction。舊書目錄可用 `novel-reader stages recap` 從既有切片重建。
+- 每批發布時把批號、章號範圍、標題與骨架追加到 `state/recap.md`，納入 publish transaction。`novel-reader stages recap` 可從既有切片重建 recap。
 - L1 派發不讀全量 recap，只讀 rolling state、記憶包與本批原文。
 - recap 全量僅供 L1.5 分篇與人工回顧。分段摘要按區間取對應段落，不全量載入。
 
@@ -207,7 +205,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 ## 9. 環境與建置
 
 - 需要 Rust stable（Edition 2024），`cargo build --release` 產出單一靜態執行檔 `novel-reader`（Windows 為 `novel-reader.exe`）。
-- 零外部執行期依賴（無需 Python、uv 或系統 OpenCC DLL）；終端輸出原生 UTF-8，Windows 不再需要額外編碼旗標。
+- 零外部執行期依賴，終端輸出原生 UTF-8。
 - 書的分析產出不進 repo。`raw/`、`chapters/`、`batches/`、`staging/` 預設被 `.gitignore` 排除。
 
 ## 10. 測試與發布紀律

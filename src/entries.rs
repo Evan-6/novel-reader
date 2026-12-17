@@ -1,7 +1,6 @@
 //! L1 條目組裝。子代理只交結構化條目 JSON，程式組裝切片、rolling state
 //! 與 index delta 三個候選檔，欄位順序、標點、換行與字形全由程式保證。
-//! 格式錯誤在源頭擋下，不靠事後修復猜測。舊 MD 直寫只保留相容讀取，
-//! 供已在 staging 的舊候選檔續跑，新提交一律走條目。
+//! 格式錯誤在源頭擋下，不靠事後修復猜測。
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -606,23 +605,18 @@ format!(
     Ok(fixes)
 }
 
-/// verify 入口整合：有條目先組裝，沒有條目但有舊 MD 時走相容路徑並明示。
-/// 回傳是否走條目路徑。
-pub fn assemble_if_present(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<bool> {
-    if entries_exist(batch) {
-        for fix in assemble(batch, start, end, batch_text)? {
-            println!("FIX {fix}");
-        }
-        Ok(true)
-    } else {
-        if Path::new(&format!("staging/L1_batch_{batch:03}.md")).exists() {
-            println!(
-                "LEGACY staging/L1_batch_{batch:03}.md 為舊 MD 直寫候選，僅相容讀取。新提交請改交 {} 條目",
-                entries_path(batch)
-            );
-        }
-        Ok(false)
+/// verify 入口整合：條目是唯一提交來源，缺條目直接報錯。
+pub fn assemble_required(batch: usize, start: i64, end: i64, batch_text: &str) -> Result<()> {
+    if !entries_exist(batch) {
+        bail!(
+            "缺條目檔 {}。staging MD 候選不支援，請改交條目後重跑",
+            entries_path(batch)
+        );
     }
+    for fix in assemble(batch, start, end, batch_text)? {
+        println!("FIX {fix}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! 整合測試：以小型 fixture 書跑完整管線，對齊 Python 版行為。
+//! 整合測試：以小型 fixture 書跑完整管線。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -47,59 +47,49 @@ fn fixture_book() -> tempfile::TempDir {
     dir
 }
 
-const EMPTY_STATE: &str = "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n";
-
-fn stage_batch(book: &Path, batch: usize, start: usize, end: usize) {
-    let fields = [
-        "表層劇情骨架",
-        "篇章斷點訊號",
-        "母題變異（Delta）",
-        "鏡像與立場碰撞",
-        "網文手藝與長線回扣",
-        "關鍵原文引證",
-        "本批退場與去向",
-        "疑點與反證",
-    ];
-    let mut report = format!("### [Batch {batch:03} | Ch. {start} - {end} | 測試]\n");
-    for field in fields {
-        report.push_str(&format!("- **{field}**："));
-        if field == "關鍵原文引證" {
-            report.push('\n');
-            for quote in ["「風起了……」", "燈亮了。😀", "回家吧。"] {
-                report.push_str(&format!(
-                    "  - 「{quote}」（Ch. {start}｜說話者：旁白｜語境：正常｜用途：映照）\n"
-                ));
-            }
-        } else if field == "本批退場與去向" {
-            report.push_str("無\n");
-        } else {
-            report.push_str("[FACT] 事件\n");
-        }
-    }
+fn stage_batch(book: &Path, batch: usize, start: usize, _end: usize) {
+    let (state, delta) = if batch == 1 {
+        (
+            serde_json::json!({
+                "active": [{"id": "E001", "text": "方明入城"}],
+                "threads": [{"id": "F001", "status": "未解", "text": "燈"}]
+            }),
+            serde_json::json!([
+                {"record_type": "entity", "id": "E001", "name": "方明", "aliases": ["小方", "阿明"], "category": "character", "status": "active", "chapter": 1, "note": "入城"},
+                {"record_type": "foreshadowing", "id": "F001", "title": "燈", "status": "未解", "chapter": 1, "related_entities": ["E001"], "note": "來歷"}
+            ]),
+        )
+    } else {
+        (
+            serde_json::json!({}),
+            serde_json::json!([
+                {"record_type": "entity", "id": "E001", "name": "方明", "aliases": ["未來別名"], "category": "character", "status": "active", "chapter": 34, "note": "歸來"},
+                {"record_type": "foreshadowing", "id": "F001", "title": "燈", "status": "已解", "chapter": 34, "related_entities": ["E001"], "note": "揭曉"}
+            ]),
+        )
+    };
+    let entries = serde_json::json!({
+        "batch": batch,
+        "title": "測試",
+        "skeleton": "[FACT] 事件",
+        "breakpoint": "無",
+        "motif": "無",
+        "mirror": "對照",
+        "callback": "回扣證明歸途已定",
+        "quotes": [
+            {"text": "「風起了……」", "chapter": start, "speaker": "旁白", "context": "正常", "purpose": "映照"},
+            {"text": "燈亮了。😀", "chapter": start, "speaker": "旁白", "context": "正常", "purpose": "映照"},
+            {"text": "回家吧。", "chapter": start, "speaker": "旁白", "context": "正常", "purpose": "映照"}
+        ],
+        "exits": [],
+        "doubts": "無",
+        "state": state,
+        "delta": delta
+    });
     write(
-        &book.join(format!("staging/L1_batch_{batch:03}.md")),
-        &report,
+        &book.join(format!("staging/L1_batch_{batch:03}.entries.json")),
+        &serde_json::to_string_pretty(&entries).unwrap(),
     );
-    let state = if batch == 1 {
-        EMPTY_STATE.replace("# Threads", "- E001 方明入城\n# Threads\n- F001 [未解] 燈")
-    } else {
-        EMPTY_STATE.to_string()
-    };
-    write(&book.join("staging/rolling_state.next.md"), &state);
-    let delta = if batch == 1 {
-        concat!(
-            "{\"record_type\":\"entity\",\"id\":\"E001\",\"name\":\"方明\",\"aliases\":[\"小方\",\"阿明\"],\"category\":\"character\",\"status\":\"active\",\"chapter\":1,\"note\":\"入城\"}\n",
-            "{\"record_type\":\"foreshadowing\",\"id\":\"F001\",\"title\":\"燈\",\"status\":\"未解\",\"chapter\":1,\"related_entities\":[\"E001\"],\"note\":\"來歷\"}\n"
-        )
-        .to_string()
-    } else {
-        concat!(
-            "{\"record_type\":\"entity\",\"id\":\"E001\",\"name\":\"方明\",\"aliases\":[\"未來別名\"],\"category\":\"character\",\"status\":\"active\",\"chapter\":34,\"note\":\"歸來\"}\n",
-            "{\"record_type\":\"foreshadowing\",\"id\":\"F001\",\"title\":\"燈\",\"status\":\"已解\",\"chapter\":34,\"related_entities\":[\"E001\"],\"note\":\"揭曉\"}\n"
-        )
-        .to_string()
-    };
-    write(&book.join("staging/index_delta.jsonl"), &delta);
 }
 
 #[test]
@@ -136,6 +126,13 @@ fn pipeline_end_to_end() {
     assert!(out.contains("checked"), "{out}");
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
     assert!(book.join("accepted/L1_slices/L1_batch_001.md").exists());
+    let out = run_ok(book, &["stages", "report", "1", "1"]);
+    assert!(out.contains("reports/L1_batch_001-001.md"), "{out}");
+    let report = std::fs::read_to_string(book.join("reports/L1_batch_001-001.md")).unwrap();
+    assert!(
+        report.starts_with("# L1 彙總報告 Batch 001-001"),
+        "{report}"
+    );
 
     // dispatch 記憶包
     let out = run_ok(book, &["stages", "next"]);
@@ -224,78 +221,26 @@ fn force_and_append() {
 }
 
 #[test]
-fn exit_section_death_auto_syncs_delta() {
+fn staging_md_without_entries_is_rejected() {
     let dir = fixture_book();
     let book = dir.path();
     run_ok(book, &["preprocess", "raw/a.txt"]);
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
-            .unwrap();
-    let b1 = &manifest["batches"][0];
-    stage_batch(
-        book,
-        1,
-        b1["start"].as_u64().unwrap() as usize,
-        b1["end"].as_u64().unwrap() as usize,
+    write(&book.join("staging/L1_batch_001.md"), "手寫候選\n");
+    write(
+        &book.join("staging/rolling_state.next.md"),
+        "# Meta\n# Recap\n# Motifs\n# Active\n# Threads\n",
     );
-    // 退場節寫死亡但 delta 無 dead 更新，程式自動補入並印 FIX，不再警告退回。
-    let slice = book.join("staging/L1_batch_001.md");
-    let text = std::fs::read_to_string(&slice).unwrap().replace(
-        "- **本批退場與去向**：無",
-        "- **本批退場與去向**：E001 方明 Ch. 5 死亡",
+    write(&book.join("staging/index_delta.jsonl"), "");
+    let out = run(book, &["verify", "1", "--selfcheck"]);
+    assert!(!out.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-    write(&slice, &text);
-    // plain verify 也走同一條自動同步路徑，不必先跑 --fix。
-    let out = run_ok(book, &["verify", "1"]);
-    assert!(out.contains("FIX"), "{out}");
-    assert!(out.contains("缺 delta dead 紀錄，已自動補入"), "{out}");
-    assert!(!out.contains("WARNING exit:E001"), "{out}");
-    let delta = std::fs::read_to_string(book.join("staging/index_delta.jsonl")).unwrap();
-    assert!(
-        delta.contains("\"status\": \"dead\"") || delta.contains("\"status\":\"dead\""),
-        "{delta}"
-    );
-    run_ok(book, &["verify", "1", "--fix", "--publish"]);
-    let entities = std::fs::read_to_string(book.join("index/entities.jsonl")).unwrap();
-    assert!(entities.contains("\"dead\""), "{entities}");
-}
-
-#[test]
-fn simplified_staging_normalized_before_quote_check() {
-    let dir = fixture_book();
-    let book = dir.path();
-    run_ok(book, &["preprocess", "raw/a.txt"]);
-    stage_batch(book, 1, 1, 23);
-    // 子代理混入簡體字與半形格式，引文也是簡體。
-    let slice = book.join("staging/L1_batch_001.md");
-    let messy = std::fs::read_to_string(&slice)
-        .unwrap()
-        .replace("「風起了……」", "「风起了……」")
-        .replace("「燈亮了。😀」", "「灯亮了。😀」")
-        .replace("- **表層劇情骨架**：", "表层剧情骨架:");
-    write(&slice, &messy);
-    // selfcheck 先正規化原地寫回，再做引文逐字比對，不白白失敗。
-    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
-    assert!(out.contains("checked"), "{out}");
-    assert!(out.contains("FIX"), "{out}");
-    let fixed = std::fs::read_to_string(&slice).unwrap();
-    assert!(fixed.contains("風"), "{fixed}");
-    assert!(!fixed.contains("风"), "{fixed}");
-    assert!(fixed.contains("- **表層劇情骨架**："), "{fixed}");
-    run_ok(book, &["verify", "1", "--fix", "--publish"]);
-    let accepted =
-        std::fs::read_to_string(book.join("accepted/L1_slices/L1_batch_001.md")).unwrap();
-    assert!(accepted.contains("風"), "{accepted}");
-    assert!(!accepted.contains("风"), "{accepted}");
-
-    // 彙總報告由程式產生。
-    let out = run_ok(book, &["stages", "report", "1", "1"]);
-    assert!(out.contains("reports/L1_batch_001-001.md"), "{out}");
-    let report = std::fs::read_to_string(book.join("reports/L1_batch_001-001.md")).unwrap();
-    assert!(
-        report.starts_with("# L1 彙總報告 Batch 001-001"),
-        "{report}"
-    );
+    assert!(combined.contains("staging MD 候選不支援"), "{combined}");
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"L1 read\""), "{out}");
 }
 
 #[test]

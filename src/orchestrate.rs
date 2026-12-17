@@ -10,9 +10,6 @@ use std::path::Path;
 use crate::schema::{self, BatchStatus};
 use crate::stages;
 
-/// 舊 MD 直寫候選三檔，僅相容讀取已在 staging 的舊候選。
-const LEGACY_STAGING: [&str; 2] = ["staging/rolling_state.next.md", "staging/index_delta.jsonl"];
-
 fn action(
     name: &str,
     params: Value,
@@ -29,18 +26,6 @@ fn action(
         "commands": commands,
         "brief": brief,
     })
-}
-
-/// 把舊 Python 腳本命令改寫成 novel-reader CLI 形式。
-fn cli_brief(brief: &str) -> String {
-    brief
-        .replace("uv run scripts/verify_batch.py", "novel-reader verify")
-        .replace("uv run scripts/stages.py", "novel-reader stages")
-        .replace(
-            "uv run scripts/orchestrate.py next",
-            "novel-reader orchestrate",
-        )
-        .replace("orchestrate.py next", "novel-reader orchestrate")
 }
 
 fn window_due(end: u64, window_end: u64, total: u64) -> bool {
@@ -87,16 +72,14 @@ fn decide(failed: Option<&str>) -> Result<Value> {
             "start": pending.start,
             "end": pending.end,
         });
-        // 條目檔是唯一提交來源。無條目但舊三檔齊全時走相容路徑。
+        // 條目檔是唯一提交來源。
         let entries = crate::entries::entries_path(i as usize);
         let staging = if Path::new(&entries).exists() {
             vec![entries]
         } else {
-            let mut legacy = vec![format!("staging/L1_batch_{i:03}.md")];
-            legacy.extend(LEGACY_STAGING.iter().map(|path| path.to_string()));
-            legacy
+            Vec::new()
         };
-        if staging.iter().all(|path| Path::new(path).exists()) {
+        if !staging.is_empty() && staging.iter().all(|path| Path::new(path).exists()) {
             if let Some(failed) = failed.filter(|text| !text.is_empty()) {
                 return Ok(action(
                     "L1 repair",
@@ -123,14 +106,14 @@ fn decide(failed: Option<&str>) -> Result<Value> {
         }
         let data = stages::dispatch(false)?;
         let next = &data["next"];
-        let brief = cli_brief(next["brief"].as_str().unwrap_or_default());
+        let brief = next["brief"].as_str().unwrap_or_default();
         return Ok(action(
             "L1 read",
             params,
             next["read"].clone(),
             next["write"].clone(),
             json!([]),
-            &brief,
+            brief,
         ));
     }
 
@@ -244,18 +227,6 @@ fn decide(failed: Option<&str>) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::schema::{Manifest, Progress};
-
-    #[test]
-    fn brief_commands_use_cli_form() {
-        assert_eq!(
-            cli_brief("uv run scripts/verify_batch.py 1 --fix --publish"),
-            "novel-reader verify 1 --fix --publish"
-        );
-        assert_eq!(
-            cli_brief("uv run scripts/stages.py next"),
-            "novel-reader stages next"
-        );
-    }
 
     #[test]
     fn window_due_boundaries() {

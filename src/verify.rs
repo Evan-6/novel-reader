@@ -1,5 +1,4 @@
-//! L1 批次驗證與發布。逐函數對照 Python 版 verify_batch.py 移植，
-//! 另加實體提及交叉檢查與本批退場與去向兩項新規格，見 SPEC 5.4 與 5.5。
+//! L1 批次驗證與發布，含實體提及交叉檢查與本批退場與去向，見 SPEC 5.4 與 5.5。
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -18,8 +17,7 @@ pub const THREAD: &str = "index/foreshadowing.jsonl";
 pub const QUOTES: &str = "index/quotes.jsonl";
 
 const STATUSES: [&str; 4] = ["未解", "部分回收", "已解", "確認誤導"];
-/// Python 版既有七欄，順序固定。本批退場與去向為新增節，位置不限定，
-/// 接受欄位列或標題列兩種寫法，避免切片模板調整時整批失效。
+/// 切片固定七欄，順序固定。本批退場與去向另列一節。
 pub const FIELDS: [&str; 7] = [
     "表層劇情骨架",
     "篇章斷點訊號",
@@ -411,311 +409,6 @@ pub fn same_name_warnings(hist: &[IndexRecord], delta: &[Value]) -> Vec<String> 
     warnings
 }
 
-/// 切片格式正規化：標題、節標題、引文行、退場節、章號與標點全由程式修。
-/// 先跑 s2tw，簡體引文轉正體後與批次原文逐字對齊，驗證不白白失敗。
-/// 回傳正規化後文本與修正說明。修不了的內容原樣保留，留給驗證報錯。
-pub fn normalize_slice(report: &str, batch: usize, start: i64, end: i64) -> (String, Vec<String>) {
-    let mut fixes: Vec<String> = Vec::new();
-    let normalized = text::normalize(report);
-    if normalized != report {
-        fixes.push("切片已跑 s2tw 與標點正規化".to_string());
-    }
-    let chapter_ref = Regex::new(r"Ch\s*[.．]\s*(\d+)").expect("章號正則固定");
-    let mut lines: Vec<String> = normalized
-        .lines()
-        .map(|line| {
-            chapter_ref
-                .replace_all(line.trim_end(), "Ch. $1")
-                .into_owned()
-        })
-        .collect();
-    // 標題行重建：批號與章號以 manifest 為準，副標題保留子代理原意。
-    let title_re = Regex::new(
-        r"^#{0,6}\s*\[?\s*Batch\s*\d+\s*[|｜]\s*Ch\.\s*\d+\s*-\s*\d+\s*[|｜]\s*(.+?)\s*\]?$",
-    )
-    .expect("標題正則固定");
-    let mut subtitle = String::new();
-    if let Some(pos) = lines
-        .iter()
-        .take(3)
-        .position(|l| title_re.is_match(l.trim()))
-    {
-        subtitle = title_re
-            .captures(lines[pos].trim())
-            .map(|c| c[1].trim().trim_matches(['[', ']']).trim().to_string())
-            .unwrap_or_default();
-        lines.remove(pos);
-    }
-    if subtitle.is_empty() {
-        subtitle = "本批核心事件".to_string();
-        fixes.push("切片標題缺失或格式不符，已依批號與章號重建".to_string());
-    }
-    let title = format!("### [Batch {batch:03} | Ch. {start} - {end} | {subtitle}]");
-    // 節標題正規化與分節。欄位列、標題列、半形冒號、缺粗體都接受。
-    let all_fields: Vec<&str> = FIELDS
-        .iter()
-        .copied()
-        .chain(std::iter::once(EXIT_FIELD))
-        .collect();
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    let mut preamble: Vec<String> = Vec::new();
-    for line in lines {
-        let trimmed = line.trim();
-        let mut matched: Option<(String, String)> = None;
-        for field in &all_fields {
-            // 簡體欄位名經 s2tw 後可能與契約名不同字，常見別名一併接受，
-            // 例如「篇章断点信号」轉為「篇章斷點信號」，契約名為「篇章斷點訊號」。
-            // 未辨識的節標題會被併入前一節，必須在此擋下。
-            let aliases: &[&str] = match *field {
-                "篇章斷點訊號" => &["篇章斷點信號", "篇章斷點信号"],
-                _ => &[],
-            };
-            let mut variants: Vec<String> = Vec::new();
-            for name in std::iter::once(field).chain(aliases.iter()) {
-                variants.extend([
-                    format!("- **{name}**："),
-                    format!("- **{name}**:"),
-                    format!("- {name}："),
-                    format!("- {name}:"),
-                    format!("**{name}**："),
-                    format!("**{name}**:"),
-                    format!("{name}："),
-                    format!("{name}:"),
-                ]);
-            }
-            if let Some(rest) = variants
-                .iter()
-                .find_map(|v| trimmed.strip_prefix(v.as_str()))
-            {
-                matched = Some((field.to_string(), rest.trim().to_string()));
-                break;
-            }
-            if trimmed.starts_with('#')
-                && (trimmed.trim_start_matches('#').trim() == *field
-                    || aliases.contains(&trimmed.trim_start_matches('#').trim()))
-            {
-                matched = Some((field.to_string(), String::new()));
-                break;
-            }
-        }
-        match matched {
-            Some((field, rest)) => {
-                let mut body = Vec::new();
-                if !rest.is_empty() {
-                    body.push(rest);
-                }
-                sections.push((field, body));
-            }
-            None => match sections.last_mut() {
-                Some((_, body)) => body.push(line),
-                None => preamble.push(line),
-            },
-        }
-    }
-    // 引文行與退場行逐行重建，其餘內容原樣保留。
-    for (field, body) in &mut sections {
-        if field == FIELDS[5] {
-            *body = body
-                .iter()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| normalize_quote_line(l, &mut fixes))
-                .collect();
-        } else if field == EXIT_FIELD {
-            *body = normalize_exit_lines(body, &mut fixes);
-        } else {
-            body.retain(|l| !l.trim().is_empty());
-        }
-    }
-    // 依契約順序重排節，退場節固定在疑點之前。缺節不補，留給驗證報錯。
-    let order: Vec<&str> = FIELDS[..6]
-        .iter()
-        .copied()
-        .chain([EXIT_FIELD, FIELDS[6]])
-        .collect();
-    let mut out: Vec<String> = vec![title];
-    let mut used = vec![false; sections.len()];
-    for field in &order {
-        for (idx, (name, body)) in sections.iter().enumerate() {
-            if name == field && !used[idx] {
-                used[idx] = true;
-                if body.is_empty() {
-                    out.push(format!("- **{field}**："));
-                } else if field == &FIELDS[5] || field == &EXIT_FIELD {
-                    // 引證與退場：標題行後逐行列條目。退場寫無時併回標題行。
-                    if field == &EXIT_FIELD && body.len() == 1 && body[0] == "無" {
-                        out.push(format!("- **{field}**：無"));
-                    } else {
-                        out.push(format!("- **{field}**："));
-                        out.extend(body.iter().cloned());
-                    }
-                } else {
-                    out.push(format!("- **{field}**：{}", body.join(" ")));
-                }
-            }
-        }
-    }
-    for (idx, (name, body)) in sections.iter().enumerate() {
-        if !used[idx] {
-            out.push(format!("- **{name}**：{}", body.join(" ")));
-        }
-    }
-    let _ = preamble;
-    (out.join("\n") + "\n", fixes)
-}
-
-/// 引文行重建為契約格式。引號、分隔符、章號寫法與語境同義詞都接受，
-/// 缺說話者或用途時填預設並記 FIX，不猜內容。
-fn normalize_quote_line(line: &str, fixes: &mut Vec<String>) -> String {
-    if quote_re().is_match(line) {
-        return line.to_string();
-    }
-    let re = Regex::new(
-        r#"^\s*[-*•]?\s*[「『“"](.+)[」』”"]\s*[（(]\s*(?:Ch\.\s*|第\s*)?(\d+)\s*章?\s*(?:[|｜]\s*說話者\s*[:：]\s*([^|｜）)]+))?(?:[|｜]\s*語境\s*[:：]\s*([^|｜）)]+))?(?:[|｜]\s*用途\s*[:：]\s*([^）)]+))?[）)]\s*(?:Q\d+-\d+)?$"#,
-    )
-    .expect("引文修復正則固定");
-    let Some(caps) = re.captures(line.trim()) else {
-        return line.to_string();
-    };
-    let speaker = caps
-        .get(3)
-        .map(|m| m.as_str().trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("旁白");
-    let context_raw = caps.get(4).map(|m| m.as_str().trim()).unwrap_or("正常");
-    let context = match context_raw {
-        "反諷" | "諷刺" | "嘲諷" => "反諷",
-        "轉述" | "引述" | "複述" => "轉述",
-        _ => "正常",
-    };
-    let purpose = caps
-        .get(5)
-        .map(|m| m.as_str().trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("未註明");
-    fixes.push("引文行格式已重建為契約格式".to_string());
-    format!(
-        "  - 「{}」（Ch. {}｜說話者：{}｜語境：{}｜用途：{}）",
-        caps[1].trim(),
-        &caps[2],
-        speaker,
-        context,
-        purpose
-    )
-}
-
-/// 退場節逐行重建。寫無時回傳單行無，條目統一縮排與章號寫法。
-fn normalize_exit_lines(body: &[String], fixes: &mut Vec<String>) -> Vec<String> {
-    let entries: Vec<&String> = body.iter().filter(|l| !l.trim().is_empty()).collect();
-    if entries.len() == 1 && matches!(entries[0].trim(), "無" | "無。" | "沒有" | "無退場")
-    {
-        return vec!["無".to_string()];
-    }
-    let id_re = Regex::new(r"([EF])\s*0*(\d+)").expect("ID 正則固定");
-    let chapter_re = Regex::new(r"(?:Ch\.\s*|第\s*)?(\d+)\s*章?").expect("章號正則固定");
-    entries
-        .iter()
-        .map(|line| {
-            let trimmed = line.trim().trim_start_matches(['-', '*', '•', ' ']).trim();
-            let Some(id_caps) = id_re.captures(trimmed) else {
-                return line.to_string();
-            };
-            let id = format!(
-                "{}{:03}",
-                &id_caps[1],
-                id_caps[2].parse::<usize>().unwrap_or_default()
-            );
-            let rest = trimmed[id_caps.get(0).unwrap().end()..].trim();
-            let chapter = chapter_re
-                .captures(rest)
-                .and_then(|c| c[1].parse::<i64>().ok());
-            let kind = [
-                "永久退場",
-                "死亡",
-                "陣亡",
-                "身亡",
-                "退場",
-                "去向決定",
-                "重傷",
-            ]
-            .iter()
-            .find(|k| rest.contains(**k))
-            .copied()
-            .unwrap_or("");
-            // 兩種寫法都認，輸出統一用舞台。s2tw 異體由 text::clean 收斂。
-            let stage = if rest.contains("離開舞台") || rest.contains("離開舞臺") {
-                " 離開舞台"
-            } else {
-                ""
-            };
-            // 名稱取 ID 後第一個詞，排除章號與類型詞。
-            let name = rest
-                .split_whitespace()
-                .next()
-                .filter(|w| !w.starts_with("Ch") && !w.contains("章") && *w != kind)
-                .unwrap_or("");
-            match chapter {
-                Some(ch) if !kind.is_empty() => {
-                    fixes.push("退場行格式已重建".to_string());
-                    format!("  - {id} {name} Ch. {ch} {kind}{stage}").replace("  Ch.", " Ch.")
-                }
-                _ => line.to_string(),
-            }
-        })
-        .collect()
-}
-
-/// rolling state 格式正規化：標題順序、ID 補零、行距與狀態括號統一，
-/// 單行內容超 40 字截斷並記 FIX。缺節補空節，內容不增刪。
-pub fn normalize_state(state: &str) -> (String, Vec<String>) {
-    let mut fixes = Vec::new();
-    let normalized = text::normalize(state);
-    if normalized != state {
-        fixes.push("rolling state 已跑 s2tw 與標點正規化".to_string());
-    }
-    let names = ["Meta", "Recap", "Motifs", "Active", "Threads"];
-    let mut sections: Vec<Vec<String>> = vec![Vec::new(); names.len()];
-    let mut current: Option<usize> = None;
-    let line_re = Regex::new(r"^\s*[-*•]\s*([BRMEF])\s*0*(\d+)\s*(?:\[\s*([^\]]+?)\s*\])?\s*(.*)$")
-        .expect("狀態行正則固定");
-    for line in normalized.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let title = trimmed.trim_start_matches('#').trim();
-            current = names.iter().position(|n| n.eq_ignore_ascii_case(title));
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(idx) = current else { continue };
-        if let Some(caps) = line_re.captures(trimmed) {
-            let id = format!(
-                "{}{:03}",
-                &caps[1],
-                caps[2].parse::<usize>().unwrap_or_default()
-            );
-            let mut content = caps[4].trim().to_string();
-            if content.chars().count() > 40 {
-                content = content.chars().take(40).collect();
-                fixes.push(format!("{id} 狀態行超 40 字，已截斷，請精簡原意"));
-            }
-            let status = caps.get(3).map(|m| format!("[{}] ", m.as_str().trim()));
-            sections[idx].push(format!("- {id} {}{content}", status.unwrap_or_default()));
-        } else {
-            sections[idx].push(trimmed.to_string());
-        }
-    }
-    let mut out = String::new();
-    for (idx, name) in names.iter().enumerate() {
-        out.push_str(&format!("# {name}\n"));
-        for line in &sections[idx] {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    (out, fixes)
-}
-
 /// delta 欄位正規化：欄位順序、型別、同義詞、aliases 去重排序、
 /// note 截斷與字形全由程式修。回傳修正說明。
 pub fn normalize_delta(delta: &mut [Value]) -> Vec<String> {
@@ -903,65 +596,16 @@ fn normalize_delta_value(value: &mut Value) {
     }
 }
 
-/// 寬容讀取 delta：全形 JSON 標點、尾逗號先修再解析。
-/// 解析不了的行回傳具體行號錯誤，不讓子代理猜。
-pub fn read_delta_lenient(path: &str) -> Result<Vec<Value>> {
-    if !Path::new(path).exists() {
-        return Ok(Vec::new());
-    }
-    let mut rows = Vec::new();
-    for (idx, line) in schema::read(path)?.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let repaired = trimmed
-            .replace(['“', '”'], "\"")
-            .replace('：', ":")
-            .replace('，', ",")
-            .trim_end_matches(',')
-            .to_string();
-        let value: Value = serde_json::from_str(&repaired).with_context(|| {
-            format!(
-                "{path} 第 {} 行不是合法 JSON 物件，請檢查引號與逗號：{}",
-                idx + 1,
-                trimmed.chars().take(80).collect::<String>()
-            )
-        })?;
-        rows.push(value);
-    }
-    Ok(rows)
-}
-
-/// 修正 staging 候選檔中的機械錯誤，回傳修正說明清單。對照 Python 版 fix_staging。
+/// 修正條目組裝後 delta 的語意不一致，回傳修正說明清單。
 pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
     let manifest = schema::load_manifest()?;
     let b = manifest.batches.get(batch.wrapping_sub(1));
     let start = b.map(|b| b.start as i64).unwrap_or_default();
     let end = b.map(|b| b.end as i64).unwrap_or_default();
-    // 順序紀律：引文逐字比對之前，先把切片、state 與 delta 跑 s2tw
-    // 與格式正規化並原地寫回。子代理混入簡體字時，引文先轉正體
-    // 與批次原文對齊，驗證不會白白失敗退回。
-    let mut fixes: Vec<String> = Vec::new();
     let slice_path = format!("staging/L1_batch_{batch:03}.md");
-    if Path::new(&slice_path).exists() {
-        let report = schema::read(&slice_path)?;
-        let (normalized, slice_fixes) = normalize_slice(&report, batch, start, end);
-        if normalized != report {
-            schema::write(&slice_path, &normalized)?;
-            fixes.extend(slice_fixes);
-        }
-    }
-    if Path::new("staging/rolling_state.next.md").exists() {
-        let state = schema::read("staging/rolling_state.next.md")?;
-        let (normalized, state_fixes) = normalize_state(&state);
-        if normalized != state {
-            schema::write("staging/rolling_state.next.md", &normalized)?;
-            fixes.extend(state_fixes);
-        }
-    }
+    let mut fixes: Vec<String> = Vec::new();
     // delta 是候選檔且修正涉及任意欄位，保留 Value，hist 改強型別。
-    let mut delta = read_delta_lenient("staging/index_delta.jsonl")?;
+    let mut delta = schema::rows("staging/index_delta.jsonl")?;
     fixes.extend(normalize_delta(&mut delta));
     let hist = load_hist()?;
     let hist_last = last_of(&hist);
@@ -1760,10 +1404,9 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let start = b.start as i64;
     let end = b.end as i64;
     let text_batch = schema::batch_text(&b)?;
-    // 條目是唯一提交來源：有條目先驗證組裝三個候選檔，再進既有驗證。
+    // 條目是唯一提交來源：先驗證組裝三個候選檔，再進驗證。
     // 引文逐字比對在組裝正規化之後做，簡體引文先轉正體與原文對齊。
-    // 無條目但有舊 MD 時走相容路徑，僅供已在 staging 的舊候選續跑。
-    crate::entries::assemble_if_present(batch, start, end, &text_batch)?;
+    crate::entries::assemble_required(batch, start, end, &text_batch)?;
     if fix || publish {
         fix_staging(batch)?;
     }
@@ -2276,20 +1919,6 @@ mod tests {
         assert!(delta.is_empty());
     }
 
-    #[test]
-    fn normalize_slice_stage_word_unified() {
-        // 舊寫法離開舞臺經修復輸出統一用舞台，冪等。
-        let messy = "## [Batch 1 | Ch.1-3 | 離別]\n- **表層劇情骨架**：[FACT] 事件（Ch. 1）。\n- **篇章斷點訊號**：無\n- **母題變異（Delta）**：無\n- **鏡像與立場碰撞**：對照\n- **網文手藝與長線回扣**：回扣 Ch. 1 證明某事\n- **關鍵原文引證**：\n  - 「風起了。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n  - 「燈亮了。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n  - 「回家吧。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n- **本批退場與去向**：\n  - E002 李念生 Ch. 3 去向決定 離開舞臺\n- **疑點與反證**：無\n";
-        let (out, _) = normalize_slice(messy, 1, 1, 3);
-        assert!(
-            out.contains("  - E002 李念生 Ch. 3 去向決定 離開舞台"),
-            "{out}"
-        );
-        assert!(!out.contains("舞臺"), "{out}");
-        let (again, _) = normalize_slice(&out, 1, 1, 3);
-        assert_eq!(again, out);
-    }
-
     fn entity(id: &str, name: &str, aliases: &[&str]) -> (String, String, BTreeSet<String>) {
         let mut names: BTreeSet<String> = aliases.iter().map(|a| a.to_string()).collect();
         names.insert(name.to_string());
@@ -2351,58 +1980,6 @@ mod tests {
         assert_eq!(threads[0].valid_to, None);
     }
     #[test]
-    fn normalize_slice_repairs_format_and_simplified() {
-        let messy = "## [Batch 1 | Ch.1-16 | 测试]\n表层剧情骨架: [FACT] 风起了,事件在Ch.3。\n- **篇章斷點訊號**:无\n- **母題變異（Delta）**：[INFERENCE] 從A轉為B\n- **鏡像與立場碰撞**：對照\n- **網文手藝與長線回扣**：回扣 Ch.1 證明某事\n- **關鍵原文引證**：\n- \"风起了……\" (第1章|說話者:旁白|語境:一般|用途:映照)\n  - 「灯亮了。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n  - 「回家吧。」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n- **疑點與反證**：無\n- **本批退場與去向**：\n- E1 方明 第5章 死亡\n";
-        let (out, fixes) = normalize_slice(messy, 1, 1, 16);
-        assert!(
-            out.starts_with("### [Batch 001 | Ch. 1 - 16 | 測試]\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains("- **表層劇情骨架**：[FACT] 風起了，事件在Ch. 3。"),
-            "{out}"
-        );
-        // 簡體引文轉正體，與批次原文逐字對齊。
-        assert!(
-            out.contains("  - 「風起了……」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）"),
-            "{out}"
-        );
-        assert!(out.contains("  - 「燈亮了。」"), "{out}");
-        assert!(out.contains("  - E001 方明 Ch. 5 死亡"), "{out}");
-        // 退場節排在疑點之前，首三行連續。
-        let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[1].starts_with("- **表層劇情骨架**："));
-        assert!(lines[2].starts_with("- **篇章斷點訊號**："));
-        assert!(out.find("本批退場與去向").unwrap() < out.find("疑點與反證").unwrap());
-        assert!(!fixes.is_empty());
-        // 冪等。
-        let (again, _) = normalize_slice(&out, 1, 1, 16);
-        assert_eq!(again, out);
-    }
-
-    #[test]
-    fn normalize_slice_simplified_field_name_not_merged() {
-        // 簡體「篇章断点信号」經 s2tw 變「篇章斷點信號」，與契約名「訊號」不同字。
-        // 未辨識時整節會被併入骨架同一行，驗證報報告欄位不符。
-        let messy = "## [Batch 1 | Ch.1-3 | 离别]\n- **表层剧情骨架**：[FACT] 陈长生与李念生下山远行（Ch. 1-2）。多年后陈长生回故地见空坟离去（Ch. 3）。\n- **篇章断点信号**：是（Ch. 3：时间跳跃多年）\n- **母题变异（Delta）**：[INFERENCE] 相伴由同行转为独行，靠时间流逝与故人消失转。\n- **镜像与立场碰撞**：陈长生独行对李念生追随，代价是别离。\n- **网文手艺与长线回扣**：回扣 Ch. 1 风起，证明离别早有预兆。\n- **关键原文引证**：\n  - 「风起了，我们走吧。」（Ch. 1｜说话者：陈长生｜语境：正常｜用途：启程）\n  - 「长生哥哥，等等我！」（Ch. 2｜说话者：李念生｜语境：正常｜用途：追随）\n  - 「只剩一座空坟」（Ch. 3｜说话者：旁白｜语境：正常｜用途：别离）\n- **本批退场与去向**：无\n- **疑点与反证**：无\n";
-        let (out, _) = normalize_slice(messy, 1, 1, 3);
-        let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[1].starts_with("- **表層劇情骨架**："), "{out}");
-        assert!(!lines[1].contains("篇章斷點"), "{out}");
-        assert_eq!(lines[2], "- **篇章斷點訊號**：是（Ch. 3：時間跳躍多年）");
-        for field in FIELDS.iter().chain(std::iter::once(&EXIT_FIELD)) {
-            assert!(
-                lines
-                    .iter()
-                    .any(|l| l.starts_with(&format!("- **{field}**："))),
-                "缺節 {field}\n{out}"
-            );
-        }
-        let (again, _) = normalize_slice(&out, 1, 1, 3);
-        assert_eq!(again, out);
-    }
-
-    #[test]
     fn normalize_delta_repairs_types_and_order() {
         let mut delta = vec![
             json!({"note":"风起了,这是一个超过四十個字的備註內容用來測試截斷功能是否正常運作啊啊啊","chapter":"Ch. 5","status":"死亡","category":"人物","aliases":"小方、阿明、小方","name":"方明","id":"e1","record_type":"實體"}),
@@ -2426,13 +2003,5 @@ mod tests {
         assert_eq!(keys[0], "record_type");
         assert_eq!(keys[1], "id");
         assert!(!fixes.is_empty());
-    }
-
-    #[test]
-    fn normalize_state_repairs_headings_and_ids() {
-        let messy =
-            "## active\n- E1 方明入城\n# Meta\n# Recap\n# Motifs\n# Threads\n- F1 [未解] 灯\n";
-        let (out, _) = normalize_state(messy);
-        assert!(out.starts_with("# Meta\n# Recap\n# Motifs\n# Active\n- E001 方明入城\n# Threads\n- F001 [未解] 燈\n"), "{out}");
     }
 }

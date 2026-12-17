@@ -406,11 +406,11 @@ mod tests {
 
     #[test]
     fn valid_at_time_slice() {
-        // 舊紀錄缺 valid_from 時退回 chapter 判定。
-        let mut legacy = entity_record(10, "active", None);
-        legacy.valid_from = None;
+        // 紀錄缺 valid_from 時退回 chapter 判定。
+        let mut missing_valid_from = entity_record(10, "active", None);
+        missing_valid_from.valid_from = None;
         let group = vec![
-            legacy,
+            missing_valid_from,
             entity_record(50, "inactive", Some(80)),
             entity_record(100, "dead", None),
         ];
