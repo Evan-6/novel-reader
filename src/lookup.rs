@@ -31,7 +31,6 @@ fn is_header(line: &str) -> bool {
 
 /// 從來源檔切出指定章節範圍的座標表，供 body 與 locate 使用。
 /// chapters 保留第一章到 end 的全部紀錄，範圍外章節 spans 為空。
-#[allow(dead_code)]
 pub fn segment(file: &str, start: usize, end: usize, encoding: &str) -> Result<Manifest> {
     let encoding = text::encoding_name(encoding)?;
     let bytes = std::fs::read(file).with_context(|| format!("讀取 {file} 失敗"))?;
@@ -297,7 +296,6 @@ fn next_arc(index: usize, progress: &Progress) -> Result<ArcRecord> {
 /// 補引文驗證與發布，限 1 到 5 則且須在本篇範圍內。
 /// staging/extra.jsonl 是候選檔，欄位集合須精確檢查且尚未定位，
 /// 故保留通用 rows 讀取，定位後轉 QuoteRecord 再以 lines_typed 發布。
-#[allow(dead_code)]
 pub fn supplement(index: usize) -> Result<()> {
     let progress = schema::current()?;
     let manifest = schema::load_manifest()?;

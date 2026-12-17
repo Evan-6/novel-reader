@@ -752,7 +752,6 @@ fn canonical_arcs_table(arcs: &[ArcRecord]) -> String {
 }
 
 /// 界內關鍵字檢索，逐章核對章檔雜湊與批次檔一致後印出命中行。
-#[allow(dead_code)]
 pub fn search(start: usize, end: usize, word: &str) -> Result<()> {
     let manifest = schema::load_manifest()?;
     schema::check(

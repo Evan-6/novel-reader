@@ -8,3 +8,5 @@ index/
 state/
 progress.json
 .transaction
+reports/
+*.upstream.md

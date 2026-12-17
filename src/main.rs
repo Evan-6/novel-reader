@@ -140,9 +140,9 @@ enum SummaryCommand {
         tolerance: f64,
     },
     Check {
-        #[arg(long, default_value = "accepted/summary.md")]
+        #[arg(long, default_value = summary::SUMMARY)]
         file: String,
-        #[arg(long, default_value = "staging/summary_plan.json")]
+        #[arg(long, default_value = summary::PLAN)]
         plan: String,
         /// 先正規化字形與標題格式再檢查
         #[arg(long)]
@@ -150,11 +150,11 @@ enum SummaryCommand {
     },
     /// 組裝分段檔為 accepted/summary.md，標題與字形由程式保證
     Assemble {
-        #[arg(long, default_value = "staging/summary_plan.json")]
+        #[arg(long, default_value = summary::PLAN)]
         plan: String,
         #[arg(long, default_value = "staging/summary_segments")]
         segments: String,
-        #[arg(long, default_value = "accepted/summary.md")]
+        #[arg(long, default_value = summary::SUMMARY)]
         file: String,
     },
 }

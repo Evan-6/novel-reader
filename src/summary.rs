@@ -11,7 +11,6 @@ use crate::schema::{self, BatchStatus, SummaryPlan, SummarySegment};
 use crate::text;
 
 pub const PLAN: &str = "staging/summary_plan.json";
-#[allow(dead_code)]
 pub const SUMMARY: &str = "accepted/summary.md";
 
 fn heading() -> &'static Regex {
