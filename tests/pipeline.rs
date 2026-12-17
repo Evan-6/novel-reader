@@ -224,28 +224,40 @@ fn force_and_append() {
 }
 
 #[test]
-fn exit_section_and_mention_warning() {
+fn exit_section_death_auto_syncs_delta() {
     let dir = fixture_book();
     let book = dir.path();
     run_ok(book, &["preprocess", "raw/a.txt"]);
-    stage_batch(book, 1, 1, 23);
-    // 退場節寫死亡但 delta 無狀態更新，應警告
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    let b1 = &manifest["batches"][0];
+    stage_batch(
+        book,
+        1,
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    // 退場節寫死亡但 delta 無 dead 更新，程式自動補入並印 FIX，不再警告退回。
     let slice = book.join("staging/L1_batch_001.md");
     let text = std::fs::read_to_string(&slice).unwrap().replace(
         "- **本批退場與去向**：無",
         "- **本批退場與去向**：E001 方明 Ch. 5 死亡",
     );
     write(&slice, &text);
-    let out = run(book, &["verify", "1", "--fix", "--publish"]);
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // plain verify 也走同一條自動同步路徑，不必先跑 --fix。
+    let out = run_ok(book, &["verify", "1"]);
+    assert!(out.contains("FIX"), "{out}");
+    assert!(out.contains("缺 delta dead 紀錄，已自動補入"), "{out}");
+    assert!(!out.contains("WARNING exit:E001"), "{out}");
+    let delta = std::fs::read_to_string(book.join("staging/index_delta.jsonl")).unwrap();
     assert!(
-        combined.contains("WARNING") || !out.status.success(),
-        "{combined}"
+        delta.contains("\"status\": \"dead\"") || delta.contains("\"status\":\"dead\""),
+        "{delta}"
     );
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    let entities = std::fs::read_to_string(book.join("index/entities.jsonl")).unwrap();
+    assert!(entities.contains("\"dead\""), "{entities}");
 }
 
 #[test]
@@ -372,6 +384,58 @@ fn entries_assemble_verify_publish() {
     // 條目檔回寫為正體，組裝產物與條目一致。
     let entries = std::fs::read_to_string(book.join("staging/L1_batch_001.entries.json")).unwrap();
     assert!(!entries.contains('风'), "{entries}");
+}
+
+#[test]
+fn entries_exit_death_auto_syncs_delta_and_revival() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["preprocess", "raw/a.txt"]);
+    stage_entries(book, "方明入城（Ch. 1）。方明死後再生（Ch. 8）。");
+    // exits 記死亡，delta 只寫入城與再生 active，dead 由程式補入。
+    let entries_path = book.join("staging/L1_batch_001.entries.json");
+    let mut entries: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&entries_path).unwrap()).unwrap();
+    entries["exits"] = serde_json::json!([
+        {"id": "E001", "name": "方明", "chapter": 5, "kind": "死亡", "permanent": false, "leave_stage": false}
+    ]);
+    entries["delta"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "record_type": "entity", "id": "E001", "name": "方明", "aliases": ["小方", "阿明"],
+            "category": "character", "status": "active", "chapter": 8, "note": "死而再生"
+        }));
+    write(
+        &entries_path,
+        &serde_json::to_string_pretty(&entries).unwrap(),
+    );
+    let out = run_ok(book, &["entries", "1"]);
+    assert!(out.contains("缺 delta dead 紀錄，已自動補入"), "{out}");
+    let delta = std::fs::read_to_string(book.join("staging/index_delta.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = delta
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let e001: Vec<(&str, i64)> = records
+        .iter()
+        .filter(|x| x["id"] == "E001")
+        .map(|x| {
+            (
+                x["status"].as_str().unwrap(),
+                x["chapter"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(e001, vec![("active", 1), ("dead", 5), ("active", 8)]);
+    // 同步結果回寫條目檔，再組裝冪等不重複補。
+    let entries_text = std::fs::read_to_string(&entries_path).unwrap();
+    assert!(entries_text.contains("\"dead\""), "{entries_text}");
+    let out = run_ok(book, &["entries", "1"]);
+    assert!(!out.contains("已自動補入"), "{out}");
+    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
+    assert!(out.contains("checked"), "{out}");
+    assert!(!out.contains("WARNING exit:E001"), "{out}");
 }
 
 #[test]

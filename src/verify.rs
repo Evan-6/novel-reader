@@ -51,7 +51,7 @@ fn int_field(x: &Value, key: &str) -> Option<i64> {
 }
 
 /// index 兩檔以強型別讀入並合併為 hist，實體在前伏筆在後，順序同舊版。
-fn load_hist() -> Result<Vec<IndexRecord>> {
+pub(crate) fn load_hist() -> Result<Vec<IndexRecord>> {
     let mut hist: Vec<IndexRecord> = schema::rows_typed::<EntityRecord>(ENTITY)?
         .into_iter()
         .map(IndexRecord::Entity)
@@ -1034,6 +1034,26 @@ pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
             }
         }
     }
+    // exits 死亡與永久退場自動同步 delta，缺紀錄補入，章號不一致對齊。
+    // 已知 ID 含切片退場節點名的 ID，缺卡者由同步依點名建卡，
+    // 非永久退場的未知 ID 仍由後續 verify 報錯。
+    if Path::new(&slice_path).exists() {
+        let report = schema::read(&slice_path)?;
+        let mut known: HashSet<String> = hist
+            .iter()
+            .filter(|x| x.is_entity())
+            .map(|x| x.id().to_string())
+            .collect();
+        known.extend(delta.iter().map(|x| str_field(x, "id").to_string()));
+        known.extend(
+            Regex::new(r"E[0-9]{3,}")
+                .expect("實體 ID 正則固定")
+                .find_iter(&report)
+                .map(|m| m.as_str().to_string()),
+        );
+        let exits = parse_exit_section(&report, &known, start, end)?;
+        fixes.extend(sync_exit_delta(&exits, &mut delta, &hist)?);
+    }
     // 狀態檔伏筆狀態未同步到 delta 時自動補紀錄。
     let mut last = hist_last.clone();
     for x in &delta {
@@ -1073,7 +1093,7 @@ pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
         }
     }
     // delta 正規化結果一律原地寫回，欄位順序與字形保證一致。
-    if Path::new("staging/index_delta.jsonl").exists() {
+    if Path::new("staging/index_delta.jsonl").exists() || !delta.is_empty() {
         schema::write_document("staging/index_delta.jsonl", &schema::lines(&delta))?;
     }
     fixes.sort();
@@ -1088,6 +1108,7 @@ pub fn fix_staging(batch: usize) -> Result<Vec<String>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitEntry {
     pub id: String,
+    pub name: String,
     pub chapter: i64,
     pub kind: String,
     pub permanent: bool,
@@ -1189,6 +1210,29 @@ pub fn parse_exit_section(
         } else {
             bail!("「{EXIT_FIELD}」第 {line_no} 行缺類型，須為死亡、退場、去向決定或重傷其一");
         };
+        // 名稱取 ID 後第一個詞。程式自動補 delta 時以此建卡，
+        // 已知實體則優先沿用 index 或 delta 的名稱與類別。
+        let name = body
+            .split_whitespace()
+            .find(|word| {
+                !id_re.is_match(word)
+                    && !word.starts_with("Ch")
+                    && !word.contains('章')
+                    && ![
+                        "死亡",
+                        "陣亡",
+                        "身亡",
+                        "喪命",
+                        "永久退場",
+                        "退場",
+                        "去向決定",
+                        "重傷",
+                    ]
+                    .contains(word)
+            })
+            .unwrap_or_default()
+            .trim_matches(['，', ',', '。'])
+            .to_string();
         for id in ids {
             schema::check(
                 known.contains(&id),
@@ -1196,6 +1240,7 @@ pub fn parse_exit_section(
             )?;
             entries.push(ExitEntry {
                 id,
+                name: name.clone(),
                 chapter,
                 kind: kind.to_string(),
                 permanent,
@@ -1211,46 +1256,175 @@ pub fn parse_exit_section(
     Ok(entries)
 }
 
-/// exits 與 delta 同 ID 同事件章號一致性。死亡須對應 dead 紀錄，
-/// 永久退場須對應 inactive 或 dead 紀錄，章號須與 exits 相同。
-/// 同 ID 同批可分章追加多筆，只要求對應事件那筆章號相同，
-/// 其他章號的追加紀錄不擋。完全缺對應紀錄時不在此報錯，
-/// 由退場連動 WARNING 處理。有紀錄但章號全不一致才報錯。
-pub fn check_exit_delta_chapters(exits: &[ExitEntry], delta: &[Value]) -> Result<()> {
-    for entry in exits {
-        let required: &[&str] = match entry.kind.as_str() {
-            "死亡" => &["dead"],
-            "退場" if entry.permanent => &["inactive", "dead"],
-            _ => continue,
+/// exits 死亡與永久退場自動同步 delta。聯動是確定性工作，收歸程式，
+/// 閱讀者只需判斷誰死亡或永久退場，不必再手寫對應狀態紀錄。
+/// 缺對應 dead 或 inactive 紀錄時自動補一筆。已有對應紀錄但章號
+/// 不一致時以 exits 為準對齊章號，閱讀者寫的 note 與其他欄位保留。
+/// 同 ID 同批多次狀態變更依章號排序，死亡後再生寫的後續 active
+/// 紀錄照常保留。回傳修正說明，呼叫端逐項印 FIX。
+pub fn sync_exit_delta(
+    exits: &[ExitEntry],
+    delta: &mut Vec<Value>,
+    hist: &[IndexRecord],
+) -> Result<Vec<String>> {
+    struct Need<'a> {
+        exit: &'a ExitEntry,
+        required: &'static [&'static str],
+        create_status: &'static str,
+        label: &'static str,
+    }
+    let needs: Vec<Need<'_>> = exits
+        .iter()
+        .filter_map(|exit| match exit.kind.as_str() {
+            "死亡" => Some(Need {
+                exit,
+                required: &["dead"],
+                create_status: "dead",
+                label: "死亡",
+            }),
+            "退場" if exit.permanent => Some(Need {
+                exit,
+                required: &["inactive", "dead"],
+                create_status: "inactive",
+                label: "永久退場",
+            }),
+            _ => None,
+        })
+        .collect();
+    if needs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 狀態同義詞一併認得，plain verify 未跑正規化時也能對應。
+    let status_matches = |record: &Value, required: &[&str]| {
+        let status = match str_field(record, "status").trim() {
+            "死亡" | "陣亡" | "身亡" => "dead",
+            "退場" | "離場" | "失蹤" => "inactive",
+            other => other,
         };
-        let mut chapters: Vec<i64> = delta
+        required.contains(&status)
+    };
+    let is_candidate = |record: &Value, need: &Need<'_>| {
+        matches!(
+            str_field(record, "record_type"),
+            "entity" | "實體" | "人物" | "角色"
+        ) && str_field(record, "id") == need.exit.id
+            && status_matches(record, need.required)
+    };
+    let mut consumed: HashSet<usize> = HashSet::new();
+    let mut pending: Vec<usize> = Vec::new();
+    // 先做同章精確配對，避免後面事件的紀錄被前面缺漏的事件挪用。
+    // 死亡、再生、再死亡時，每個 exits 事件各配一筆。
+    for (need_idx, need) in needs.iter().enumerate() {
+        let exact = delta.iter().enumerate().find(|(idx, record)| {
+            !consumed.contains(idx)
+                && is_candidate(record, need)
+                && int_field(record, "chapter") == Some(need.exit.chapter)
+        });
+        match exact {
+            Some((idx, _)) => {
+                consumed.insert(idx);
+            }
+            None => pending.push(need_idx),
+        }
+    }
+    let mut fixes: Vec<String> = Vec::new();
+    for need_idx in pending {
+        let need = &needs[need_idx];
+        let exit = need.exit;
+        // 有對應狀態紀錄但章號不一致，選章號最接近者對齊。
+        // note、name、aliases、category 全保留，只改 chapter。
+        let candidate = delta
             .iter()
-            .filter(|x| {
-                str_field(x, "record_type") == "entity"
-                    && str_field(x, "id") == entry.id
-                    && required.contains(&str_field(x, "status"))
+            .enumerate()
+            .filter(|(idx, record)| !consumed.contains(idx) && is_candidate(record, need))
+            .min_by_key(|(idx, record)| {
+                let chapter = int_field(record, "chapter").unwrap_or(i64::MAX);
+                ((chapter - exit.chapter).abs(), chapter, *idx)
             })
-            .filter_map(|x| int_field(x, "chapter"))
-            .collect();
-        if chapters.is_empty() || chapters.contains(&entry.chapter) {
+            .map(|(idx, _)| idx);
+        if let Some(idx) = candidate {
+            consumed.insert(idx);
+            let old = int_field(&delta[idx], "chapter");
+            delta[idx]["chapter"] = json!(exit.chapter);
+            fixes.push(match old {
+                Some(old) => format!(
+                    "{} exits {} Ch. {} 與 delta {} 紀錄章號 Ch. {old} 不一致，已以 exits 為準對齊章號，note 保留",
+                    exit.id, need.label, exit.chapter, need.required.join(" 或 ")
+                ),
+                None => format!(
+                    "{} exits {} Ch. {} 的 delta {} 紀錄缺章號，已以 exits 為準補齊，note 保留",
+                    exit.id, need.label, exit.chapter, need.required.join(" 或 ")
+                ),
+            });
             continue;
         }
-        chapters.sort_unstable();
-        chapters.dedup();
-        let actual = chapters
+        // 缺紀錄時自動補。名稱、別名與類別優先沿用本批 delta 同 ID
+        // 紀錄，其次 index 最新紀錄，最後用 exits 點名的名稱建卡。
+        let template = delta
             .iter()
-            .map(|c| format!("Ch. {c}"))
-            .collect::<Vec<_>>()
-            .join("、");
-        bail!(
-            "{} exits 章號 Ch. {} 與 delta {} 紀錄章號 {actual} 不一致，請把 delta 對應事件紀錄的 chapter 改為 {}，或修正 exits 的 chapter。同 ID 其他分章追加紀錄不受影響",
-            entry.id,
-            entry.chapter,
-            required.join(" 或 "),
-            entry.chapter
-        );
+            .filter(|record| {
+                matches!(
+                    str_field(record, "record_type"),
+                    "entity" | "實體" | "人物" | "角色"
+                ) && str_field(record, "id") == exit.id
+            })
+            .max_by_key(|record| {
+                let chapter = int_field(record, "chapter").unwrap_or_default();
+                (chapter <= exit.chapter, chapter)
+            });
+        let hist_template = hist.iter().rev().find_map(|record| match record {
+            IndexRecord::Entity(entity) if entity.id == exit.id => Some(entity),
+            _ => None,
+        });
+        let name = template
+            .map(|record| str_field(record, "name").to_string())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| hist_template.map(|entity| entity.name.clone()))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| exit.name.clone());
+        schema::check(
+            !name.trim().is_empty(),
+            format!(
+                "{} exits {} Ch. {} 缺 delta {} 紀錄且無名稱可建卡，請在 exits 點名或在 delta 補一筆該實體紀錄",
+                exit.id, need.label, exit.chapter, need.create_status
+            ),
+        )?;
+        let aliases = template
+            .and_then(|record| record.get("aliases").cloned())
+            .filter(|aliases| aliases.is_array())
+            .or_else(|| hist_template.map(|entity| json!(entity.aliases)))
+            .unwrap_or_else(|| json!([]));
+        let category = template
+            .map(|record| str_field(record, "category").to_string())
+            .filter(|category| ["character", "org", "item"].contains(&category.as_str()))
+            .or_else(|| hist_template.map(|entity| entity.category.clone()))
+            .unwrap_or_else(|| "character".to_string());
+        delta.push(json!({
+            "record_type": "entity",
+            "id": exit.id,
+            "name": name,
+            "aliases": aliases,
+            "category": category,
+            "status": need.create_status,
+            "chapter": exit.chapter,
+            "note": format!("自動同步{}狀態", need.label),
+        }));
+        fixes.push(format!(
+            "{} exits {} Ch. {} 缺 delta {} 紀錄，已自動補入",
+            exit.id, need.label, exit.chapter, need.create_status
+        ));
     }
-    Ok(())
+    if !fixes.is_empty() {
+        // 依章號升序，同章同 ID 保持既有先後。補入的死亡紀錄排在
+        // 較晚章號的再生 active 之前，順序依事件章號。
+        delta.sort_by(|a, b| {
+            int_field(a, "chapter")
+                .unwrap_or_default()
+                .cmp(&int_field(b, "chapter").unwrap_or_default())
+                .then_with(|| str_field(a, "id").cmp(str_field(b, "id")))
+        });
+    }
+    Ok(fixes)
 }
 
 /// 交叉檢查單一命中實體。
@@ -1597,8 +1771,56 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
     let key = format!("L1_batch_{batch:03}.md");
     let report = schema::read(&format!("staging/{key}"))?;
     let mut state = schema::read("staging/rolling_state.next.md")?;
-    let delta = schema::rows("staging/index_delta.jsonl")?;
+    let mut delta = schema::rows("staging/index_delta.jsonl")?;
     let hist = load_hist()?;
+    // exits 死亡與永久退場在 schema 檢查前自動同步 delta。
+    // plain verify 與 selfcheck、fix、publish 走同一條聯動路徑，
+    // 缺紀錄補入，章號不一致以 exits 為準對齊，逐項印 FIX。
+    let mut known_for_exits: HashSet<String> = hist
+        .iter()
+        .filter(|x| x.is_entity())
+        .map(|x| x.id().to_string())
+        .collect();
+    known_for_exits.extend(delta.iter().map(|x| str_field(x, "id").to_string()));
+    known_for_exits.extend(
+        Regex::new(r"E[0-9]{3,}")
+            .expect("實體 ID 正則固定")
+            .find_iter(&report)
+            .map(|m| m.as_str().to_string()),
+    );
+    let exits = parse_exit_section(&report, &known_for_exits, start, end)?;
+    let mut sync_fixes = normalize_delta(&mut delta);
+    sync_fixes.extend(sync_exit_delta(&exits, &mut delta, &hist)?);
+    if !sync_fixes.is_empty() {
+        sync_fixes.sort();
+        sync_fixes.dedup();
+        for fix in &sync_fixes {
+            println!("FIX {fix}");
+        }
+        schema::write_document("staging/index_delta.jsonl", &schema::lines(&delta))?;
+    }
+    // 同步後仍不存在於 index 或 delta 的退場 ID 無法自動修復。
+    // 死亡與永久退場已依點名建卡，其餘類型多半是 ID 筆誤，直接指出。
+    let known_after_sync: HashSet<String> = hist
+        .iter()
+        .filter(|x| x.is_entity())
+        .map(|x| x.id().to_string())
+        .chain(
+            delta
+                .iter()
+                .filter(|x| str_field(x, "record_type") == "entity")
+                .map(|x| str_field(x, "id").to_string()),
+        )
+        .collect();
+    for entry in &exits {
+        schema::check(
+            known_after_sync.contains(&entry.id),
+            format!(
+                "「{EXIT_FIELD}」第 {} 行實體 {} 不存在於 index 或本批 delta，請修正 ID 或先在 delta 建卡",
+                entry.line, entry.id
+            ),
+        )?;
+    }
     let last = delta_schema(&delta, &b, &hist)?;
     let hist_last = last_of(&hist);
     let old = state_ids(&schema::read("state/rolling_state.md")?, &hist_last)?;
@@ -1651,25 +1873,11 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
             .any(|tag| report.contains(tag)),
         "缺證據標籤",
     )?;
-    // 退場節解析與 delta 狀態連動。死亡須有 dead 紀錄，永久退場須有 inactive 或 dead。
-    let mut known_entities: HashSet<String> = hist
-        .iter()
-        .filter(|x| x.is_entity())
-        .map(|x| x.id().to_string())
-        .collect();
-    known_entities.extend(
-        delta
-            .iter()
-            .filter(|x| str_field(x, "record_type") == "entity")
-            .map(|x| str_field(x, "id").to_string()),
-    );
-    let exits = parse_exit_section(&report, &known_entities, start, end)?;
-    check_exit_delta_chapters(&exits, &delta)?;
+    // 死亡與永久退場已由程式同步 delta，不再產出漏更新警告。
+    // 去向決定離開舞台仍需閱讀者判斷去向，缺狀態更新時保留警告。
     let mut warnings = same_name_warnings(&hist, &delta);
     for entry in &exits {
         let required: &[&str] = match entry.kind.as_str() {
-            "死亡" => &["dead"],
-            "退場" if entry.permanent => &["inactive", "dead"],
             "去向決定" if entry.stage_leaving => &["inactive", "active"],
             _ => continue,
         };
@@ -1687,11 +1895,7 @@ fn verify_inner(batch: usize, fix: bool, publish: bool, ack: &[String]) -> Resul
                 "WARNING {warning_id} {} Ch. {} {} 但 index_delta 缺狀態更新，期望 status 為 {}",
                 entry.id,
                 entry.chapter,
-                if entry.permanent {
-                    "永久退場"
-                } else {
-                    entry.kind.as_str()
-                },
+                entry.kind.as_str(),
                 required.join(" 或 ")
             );
         }
@@ -1943,6 +2147,7 @@ mod tests {
         let entries = parse_exit_section(some, &known, 1, 16).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].kind, "死亡");
+        assert_eq!(entries[0].name, "方明");
         assert_eq!(entries[0].chapter, 5);
         assert!(entries[1].permanent);
         assert_eq!(entries[1].chapter, 9);
@@ -1963,6 +2168,7 @@ mod tests {
     fn exit_entry(id: &str, chapter: i64, kind: &str, permanent: bool) -> ExitEntry {
         ExitEntry {
             id: id.to_string(),
+            name: "方明".to_string(),
             chapter,
             kind: kind.to_string(),
             permanent,
@@ -1971,48 +2177,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn exit_delta_chapter_mismatch_errors_with_both_chapters() {
-        let exits = vec![exit_entry("E001", 5, "死亡", false)];
-        let delta = vec![
-            json!({"record_type":"entity","id":"E001","status":"active","chapter":3}),
-            json!({"record_type":"entity","id":"E001","status":"dead","chapter":4}),
-        ];
-        let err = check_exit_delta_chapters(&exits, &delta).unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("E001"), "{message}");
-        assert!(message.contains("exits 章號 Ch. 5"), "{message}");
-        assert!(message.contains("紀錄章號 Ch. 4"), "{message}");
-        assert!(message.contains("chapter 改為 5"), "{message}");
+    fn entity_record(id: &str, status: &str, chapter: i64, note: &str) -> Value {
+        json!({
+            "record_type": "entity",
+            "id": id,
+            "name": "方明",
+            "aliases": ["小方"],
+            "category": "character",
+            "status": status,
+            "chapter": chapter,
+            "note": note
+        })
     }
 
     #[test]
-    fn exit_delta_chapter_match_allows_split_appends() {
-        // 同 ID 分章追加多筆，對應事件那筆章號相同即通過。
+    fn sync_exit_delta_adds_missing_death_and_keeps_revival() {
+        // 死亡缺 dead 紀錄時自動補入，後續再生 active 照常保留。
+        // 順序依章號，死亡在再生之前。
+        let exits = vec![exit_entry("E001", 5, "死亡", false)];
+        let mut delta = vec![
+            entity_record("E001", "active", 3, "入城"),
+            entity_record("E001", "active", 8, "死而再生"),
+        ];
+        let fixes = sync_exit_delta(&exits, &mut delta, &[]).unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert!(
+            fixes[0].contains("缺 delta dead 紀錄，已自動補入"),
+            "{fixes:?}"
+        );
+        let statuses: Vec<(&str, i64)> = delta
+            .iter()
+            .map(|x| (str_field(x, "status"), int_field(x, "chapter").unwrap()))
+            .collect();
+        assert_eq!(statuses, vec![("active", 3), ("dead", 5), ("active", 8)]);
+        assert_eq!(delta[1]["name"], "方明");
+        assert_eq!(delta[1]["aliases"], json!(["小方"]));
+        assert_eq!(delta[2]["note"], "死而再生");
+        // 冪等，再同步不重複補。
+        assert!(sync_exit_delta(&exits, &mut delta, &[]).unwrap().is_empty());
+        assert_eq!(delta.len(), 3);
+    }
+
+    #[test]
+    fn sync_exit_delta_aligns_chapter_and_keeps_note() {
+        // 章號不一致以 exits 為準對齊，閱讀者寫的 note 保留。
+        let exits = vec![exit_entry("E001", 5, "死亡", false)];
+        let mut delta = vec![
+            entity_record("E001", "active", 3, "入城"),
+            entity_record("E001", "dead", 4, "戰死城外"),
+        ];
+        let fixes = sync_exit_delta(&exits, &mut delta, &[]).unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert!(fixes[0].contains("紀錄章號 Ch. 4 不一致"), "{fixes:?}");
+        assert!(
+            fixes[0].contains("已以 exits 為準對齊章號，note 保留"),
+            "{fixes:?}"
+        );
+        assert_eq!(delta[1]["chapter"], 5);
+        assert_eq!(delta[1]["note"], "戰死城外");
+    }
+
+    #[test]
+    fn sync_exit_delta_permanent_and_multiple_deaths() {
+        // 永久退場缺紀錄補 inactive。已有同章 dead 視為已同步，不重複補。
         let exits = vec![
             exit_entry("E001", 5, "死亡", false),
+            exit_entry("E001", 9, "死亡", false),
             exit_entry("E002", 9, "退場", true),
+            exit_entry("E003", 9, "退場", true),
         ];
-        let delta = vec![
-            json!({"record_type":"entity","id":"E001","status":"active","chapter":3}),
-            json!({"record_type":"entity","id":"E001","status":"dead","chapter":5}),
-            json!({"record_type":"entity","id":"E002","status":"inactive","chapter":7}),
-            json!({"record_type":"entity","id":"E002","status":"inactive","chapter":9}),
+        let mut delta = vec![
+            entity_record("E001", "active", 7, "再生"),
+            entity_record("E001", "dead", 9, "再死"),
+            entity_record("E003", "dead", 9, "退場即死"),
         ];
-        check_exit_delta_chapters(&exits, &delta).unwrap();
-        // 永久退場只有較早章號的 inactive 紀錄，章號不一致報錯。
-        let delta =
-            vec![json!({"record_type":"entity","id":"E002","status":"inactive","chapter":7})];
-        let err = check_exit_delta_chapters(&exits[1..], &delta).unwrap_err();
-        assert!(format!("{err:#}").contains("紀錄章號 Ch. 7"));
-        // 缺對應紀錄不在此報錯，交退場連動 WARNING。
-        check_exit_delta_chapters(&exits, &[]).unwrap();
-        // 非永久退場與重傷不檢查章號。
+        let fixes = sync_exit_delta(&exits, &mut delta, &[]).unwrap();
+        assert_eq!(fixes.len(), 2, "{fixes:?}");
+        let e001: Vec<(&str, i64)> = delta
+            .iter()
+            .filter(|x| str_field(x, "id") == "E001")
+            .map(|x| (str_field(x, "status"), int_field(x, "chapter").unwrap()))
+            .collect();
+        assert_eq!(e001, vec![("dead", 5), ("active", 7), ("dead", 9)]);
+        let e002 = delta
+            .iter()
+            .find(|x| str_field(x, "id") == "E002")
+            .expect("永久退場應自動補 inactive");
+        assert_eq!(e002["status"], "inactive");
+        assert_eq!(e002["chapter"], 9);
+        assert_eq!(e002["name"], "方明");
+        // 非永久退場與重傷不自動同步。
         let exits = vec![
             exit_entry("E001", 5, "退場", false),
             exit_entry("E002", 6, "重傷", false),
         ];
-        check_exit_delta_chapters(&exits, &delta).unwrap();
+        let mut delta = Vec::new();
+        assert!(sync_exit_delta(&exits, &mut delta, &[]).unwrap().is_empty());
+        assert!(delta.is_empty());
     }
 
     #[test]

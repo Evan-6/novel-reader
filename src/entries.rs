@@ -569,7 +569,24 @@ format!(
 })?;
     validate_and_normalize(&mut entries, batch, start, end, batch_text)?;
     let mut delta = entries.delta.clone();
-    let delta_fixes = verify::normalize_delta(&mut delta);
+    let mut delta_fixes = verify::normalize_delta(&mut delta);
+    // exits 死亡與永久退場自動同步 delta，缺紀錄補入，章號不一致對齊。
+    // 同步結果回寫條目檔，條目仍是唯一真相來源，組裝冪等不重複補。
+    let exits: Vec<verify::ExitEntry> = entries
+        .exits
+        .iter()
+        .map(|exit| verify::ExitEntry {
+            id: exit.id.clone(),
+            name: exit.name.clone(),
+            chapter: exit.chapter,
+            kind: exit.kind.clone(),
+            permanent: exit.permanent,
+            stage_leaving: exit.leave_stage,
+            line: 0,
+        })
+        .collect();
+    let hist = verify::load_hist()?;
+    delta_fixes.extend(verify::sync_exit_delta(&exits, &mut delta, &hist)?);
     entries.delta = delta.clone();
     schema::write_document(&path, &schema::dump_typed(&entries))?;
     // 組裝產物已正規化，直接原子寫入。經文件正規化會壓掉引文行縮排。
