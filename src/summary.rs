@@ -337,6 +337,66 @@ fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
     found
 }
 
+/// 同句分句頭尾回音警告。長子句去重以 12 字為門檻，抓不到
+/// 同一句號內由逗號隔開的短分句重述。只比相隔至少一個分句的
+/// 分句，避免正常承接被誤報。分句去標點至少 6 字，共享 bigram
+/// 至少三個、Dice 0.25 以上且較短分句被涵蓋三成以上才警告。
+/// 語意換說法而字面重疊低的回音仍靠審核，程式只警告不判不合格。
+fn intra_sentence_echo_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
+            .collect()
+    };
+    let grams = |s: &str| -> HashSet<(char, char)> {
+        let chars: Vec<char> = s.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let mut found = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        for sentence in segment.body.split(['。', '！', '？', '\n']) {
+            let clauses: Vec<String> = sentence
+                .split(['，', '、', '；', '：'])
+                .map(normalize)
+                .filter(|clause| clause.chars().count() >= 6)
+                .collect();
+            // 同一後分句只報相似度最高的一組，避免一處回音洗版。
+            let mut best: BTreeMap<usize, Duplicate> = BTreeMap::new();
+            for (i, first) in clauses.iter().enumerate() {
+                let first_grams = grams(first);
+                for (j, second) in clauses.iter().enumerate().skip(i + 2) {
+                    let second_grams = grams(second);
+                    let shared = first_grams.intersection(&second_grams).count();
+                    let score = bigram_dice(first, second);
+                    let containment =
+                        shared as f64 / first_grams.len().min(second_grams.len()).max(1) as f64;
+                    if shared >= 3 && score >= 0.25 && containment >= 0.30 {
+                        let duplicate = Duplicate {
+                            score,
+                            where_: format!(
+                                "段 {} Ch. {}-{} 同句分句",
+                                index + 1,
+                                segment.start,
+                                segment.end
+                            ),
+                            first: first.clone(),
+                            second: second.clone(),
+                        };
+                        match best.get(&j) {
+                            Some(old) if old.score >= score => {}
+                            _ => {
+                                best.insert(j, duplicate);
+                            }
+                        }
+                    }
+                }
+            }
+            found.extend(best.into_values());
+        }
+    }
+    found
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -390,6 +450,56 @@ fn load_slices() -> String {
     slices
 }
 
+/// 日式漢字姓名不加歐美音譯中點。判定只用 index 內部證據，
+/// 不硬編碼姓氏。canonical 本來無中點的人物名，摘要若在二字
+/// 姓氏後插入中點，統一回 canonical。canonical 帶中點但同二字
+/// 姓氏另有無中點人物名，且中點後為一至三字漢字名時，視為
+/// 同一家族的日式姓名被誤加中點，統一為無中點寫法。歐美音譯
+/// 全名沒有同姓氏無中點證據，不受影響，中點遺失仍照舊補回。
+fn dotless_name_groups(records: &[(String, String, String)]) -> Vec<NameGroup> {
+    let all_cjk =
+        |s: &str| !s.is_empty() && s.chars().all(|c| text::hanzi_count(&c.to_string()) > 0);
+    let joined_surnames: HashSet<String> = records
+        .iter()
+        .filter(|(_, name, category)| {
+            category == "character"
+                && !name.contains('·')
+                && (3..=5).contains(&name.chars().count())
+                && all_cjk(name)
+        })
+        .map(|(_, name, _)| name.chars().take(2).collect())
+        .collect();
+    let mut groups = Vec::new();
+    for (id, name, category) in records {
+        if category != "character" {
+            continue;
+        }
+        if let Some((surname, given)) = name.split_once('·') {
+            let joined = format!("{surname}{given}");
+            if surname.chars().count() == 2
+                && (1..=3).contains(&given.chars().count())
+                && all_cjk(&joined)
+                && joined_surnames.contains(surname)
+            {
+                groups.push(NameGroup {
+                    id: id.clone(),
+                    chosen: joined.clone(),
+                    variants: vec![name.clone(), joined],
+                });
+            }
+        } else if (3..=5).contains(&name.chars().count()) && all_cjk(name) {
+            let surname: String = name.chars().take(2).collect();
+            let given: String = name.chars().skip(2).collect();
+            groups.push(NameGroup {
+                id: id.clone(),
+                chosen: name.clone(),
+                variants: vec![format!("{surname}·{given}"), name.clone()],
+            });
+        }
+    }
+    groups
+}
+
 /// 從 index 最新紀錄收集實體名稱與別名，依字形相近分組。
 /// 選定寫法以 L1 切片出現次數最高者為準，切片是摘要素材，
 /// 寫法以素材多數為準，不硬編碼任何人名。
@@ -404,7 +514,22 @@ fn name_groups() -> Vec<NameGroup> {
         }
     }
     let slices = load_slices();
-    let mut groups = Vec::new();
+    let dotless_records: Vec<(String, String, String)> = latest
+        .values()
+        .map(|record| {
+            (
+                record.id.clone(),
+                record.name.clone(),
+                record.category.clone(),
+            )
+        })
+        .collect();
+    let mut groups = dotless_name_groups(&dotless_records);
+    let dotless_ids: HashSet<String> = groups
+        .iter()
+        .filter(|group| !group.chosen.contains('·'))
+        .map(|group| group.id.clone())
+        .collect();
     for record in latest.values() {
         let mut forms: Vec<String> = Vec::new();
         // 全名間隔號前段也是常見簡稱寫法，一併納入變體對照。
@@ -495,7 +620,7 @@ fn name_groups() -> Vec<NameGroup> {
         // 全名間隔號遺失時生成無間隔號變體，選定寫法固定為 index
         // canonical 全名。只處理 index 已登記的全名，不猜測專名切分，
         // 簡稱照常可用，不會被擴寫成全名。
-        if record.name.contains('·') {
+        if record.name.contains('·') && !dotless_ids.contains(&record.id) {
             let joined = record.name.replace('·', "");
             if joined.chars().count() >= 4
                 && !groups
@@ -1299,6 +1424,14 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             dup.where_, dup.score, dup.first, dup.second
         );
     }
+    // 同句分句頭尾回音只警告，逐組確認後分句是否只是重述前分句。
+    let intra_echo = intra_sentence_echo_warnings(&parsed);
+    for dup in &intra_echo {
+        println!(
+            "同句分句回音警告 {} 相似度 {:.2}「{}」與「{}」",
+            dup.where_, dup.score, dup.first, dup.second
+        );
+    }
     // 語句完整性是辯論修訂後的確定性 gate，斷句直接不合格。
     for (index, segment) in parsed.iter().enumerate() {
         for incomplete in incomplete_sentences(&segment.body) {
@@ -1358,10 +1491,11 @@ pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
             residues.join("、")
         );
     }
-    if dup_warnings > 0 || dup_errors > 0 || !adjacent.is_empty() {
+    if dup_warnings > 0 || dup_errors > 0 || !adjacent.is_empty() || !intra_echo.is_empty() {
         println!(
-            "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組",
-            adjacent.len()
+            "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組，同句分句回音警告 {} 組",
+            adjacent.len(),
+            intra_echo.len()
         );
     }
     if syntax_warnings > 0 || !leakage.is_empty() {
@@ -1597,6 +1731,22 @@ mod tests {
     }
 
     #[test]
+    fn intra_sentence_clause_echo_warned_not_normal_progression() {
+        // 同一句號內頭尾分句重述，長子句門檻抓不到，分句層級警告。
+        let echo = parse_segments(
+            "## Ch. 1-1\n隊長下令全軍撤退，傷員先上車，後衛守住橋口，隊長下令全軍全面撤退。\n",
+        );
+        let found = intra_sentence_echo_warnings(&echo);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].where_.contains("同句分句"));
+        // 正常推進且分句只共享人名，不警告。
+        let normal = parse_segments(
+            "## Ch. 1-1\n隊長下令全軍撤退，傷員先上車，後衛守住橋口，斥候回報敵軍尚未追來。\n",
+        );
+        assert!(intra_sentence_echo_warnings(&normal).is_empty());
+    }
+
+    #[test]
     fn name_variants_unified_not_descriptive_aliases() {
         assert!(name_variant("菲莉絲", "菲利絲"));
         assert!(name_variant("菲利絲", "菲利克斯"));
@@ -1709,6 +1859,33 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(name_variant_hits("甲乙丙丁現身", &groups).len(), 1);
         assert!(name_variant_hits("甲乙·丙丁現身，甲乙離開", &groups).is_empty());
+    }
+
+    #[test]
+    fn japanese_kanji_names_drop_middle_dot_european_names_keep_it() {
+        // 同姓氏已有無中點人物名時，家族成員誤加的中點統一移除。
+        // 無此證據的歐美音譯全名不建無中點組，仍由舊機制補中點。
+        let records = vec![
+            (
+                "E001".to_string(),
+                "甲乙丙".to_string(),
+                "character".to_string(),
+            ),
+            (
+                "E002".to_string(),
+                "甲乙·丁戊".to_string(),
+                "character".to_string(),
+            ),
+            (
+                "E003".to_string(),
+                "己庚辛·壬癸子".to_string(),
+                "character".to_string(),
+            ),
+        ];
+        let groups = dotless_name_groups(&records);
+        let (out, _) = unify_names("甲乙·丙與甲乙·丁戊同行，己庚辛·壬癸子在旁。", &groups);
+        assert_eq!(out, "甲乙丙與甲乙丁戊同行，己庚辛·壬癸子在旁。");
+        assert!(groups.iter().all(|group| group.id != "E003"));
     }
 
     #[test]

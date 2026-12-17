@@ -127,7 +127,22 @@ const CONVERSION_FIXES: &[(&str, &str)] = &[
     // 通用詞組，揹包、揹負、摺紙、摺疊等正常用法不動。
     ("違揹", "違背"),
     ("摺磨", "折磨"),
+    // 只作量詞時繁體寫隻。像只後接形容詞組是量詞用法，
+    // 像只會、像只是等副詞用法不收，避免誤改。
+    ("像只丟人", "像隻丟人"),
 ];
+
+/// 只在數詞或指示詞後作量詞時應寫隻，例如一只貓、這只手。
+/// 只有、只是、只要、只能、只會等副詞用法不動。後接字元若是
+/// 副詞詞組的第二字，不判量詞。
+fn measure_zhi_at(chars: &[char], i: usize) -> bool {
+    chars.get(i) == Some(&'只')
+        && i > 0
+        && "一二兩三四五六七八九十幾這那每某".contains(chars[i - 1])
+        && chars.get(i + 1).is_some_and(|next| {
+            is_cjk(*next) && !"有是要能會好得怕管顧求想看聽說做".contains(*next)
+        })
+}
 
 fn fix_conversion(s: &str) -> String {
     let mut out = s.to_string();
@@ -157,6 +172,8 @@ fn fix_conversion(s: &str) -> String {
                 .is_some_and(|next| is_cjk(*next) && !"確時則繩備".contains(*next))
         {
             fixed.push('准');
+        } else if measure_zhi_at(&chars, i) {
+            fixed.push('隻');
         } else {
             fixed.push(c);
         }
@@ -179,6 +196,9 @@ pub fn conversion_residues(s: &str) -> Vec<&'static str> {
         .any(|w| w[0] == '不' && w[1] == '準' && is_cjk(w[2]) && !"確時則繩備".contains(w[2]));
     if bad_zhun {
         found.push("不準（禁止義應為不准）");
+    }
+    if (0..chars.len()).any(|i| measure_zhi_at(&chars, i)) {
+        found.push("只（量詞應為隻）");
     }
     found
 }
@@ -456,6 +476,14 @@ mod tests {
         assert_eq!(clean("揹包與揹負，摺紙與摺疊"), "揹包與揹負，摺紙與摺疊");
         assert!(conversion_residues("違揹意願").contains(&"違揹"));
         assert!(conversion_residues("摺磨他").contains(&"摺磨"));
+        // 只作量詞改隻，副詞用法不誤改。
+        assert_eq!(
+            clean("像只丟人現眼的野狗，一只貓與這只手"),
+            "像隻丟人現眼的野狗，一隻貓與這隻手"
+        );
+        assert_eq!(clean("只有他只是只會等待"), "只有他只是只會等待");
+        assert!(conversion_residues("像只丟人現眼的野狗").contains(&"像只丟人"));
+        assert!(conversion_residues("一只貓").contains(&"只（量詞應為隻）"));
     }
 
     #[test]
