@@ -389,6 +389,6 @@ fn entries_reject_foreign_tokens_and_overlong_skeleton() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(combined.contains("超過上限 250"), "{combined}");
+    assert!(combined.contains("超過本批上限 250"), "{combined}");
     assert!(!book.join("staging/L1_batch_001.md").exists());
 }

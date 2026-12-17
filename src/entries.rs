@@ -13,10 +13,19 @@ use crate::schema;
 use crate::text;
 use crate::verify;
 
-/// 骨架漢字上限。prompt 要求通常 100 到 150 字，高密度可至 250 字。
-pub const SKELETON_MAX_HANZI: usize = 250;
-/// 其他敘述欄位漢字上限，擋失控灌水，不擋正常分析。
-pub const FIELD_MAX_HANZI: usize = 400;
+/// 骨架漢字上限與批次原文漢字數連動。量測三本書，批次漢字中位數
+/// 約 4 萬到 4.8 萬，固定 250 字在長章書常頂到上限擠掉資訊。
+/// 上限為批次漢字除以 160，夾在 250 到 450 之間。短章網文批次
+/// 約 4 萬字維持 250 不變，長章書隨批次放大，450 封頂避免骨架變摘要。
+pub fn skeleton_limit(batch_hanzi: usize) -> usize {
+    (batch_hanzi / 160).clamp(250, 450)
+}
+
+/// 其他敘述欄位上限。母題鏡像回扣不隨事件密度線性成長，維持 400
+/// 擋灌水。但骨架上限放大時欄位上限不低於骨架，避免分析欄比骨架還窄。
+pub fn field_limit(batch_hanzi: usize) -> usize {
+    skeleton_limit(batch_hanzi).max(400)
+}
 
 pub fn entries_path(batch: usize) -> String {
     format!("staging/L1_batch_{batch:03}.entries.json")
@@ -233,45 +242,48 @@ pub fn validate_and_normalize(
         ));
     }
     check_field("title", &entries.title, 40, batch_text, &mut errors);
-    check_field(
-        "skeleton 骨架",
-        &entries.skeleton,
-        SKELETON_MAX_HANZI,
-        batch_text,
-        &mut errors,
-    );
+    let batch_hanzi = text::hanzi_count(batch_text);
+    let skeleton_max = skeleton_limit(batch_hanzi);
+    let field_max = field_limit(batch_hanzi);
+    let skeleton_hanzi = text::hanzi_count(&entries.skeleton);
+    if skeleton_hanzi > skeleton_max {
+        errors.push(format!(
+            "skeleton 骨架 {skeleton_hanzi} 漢字，超過本批上限 {skeleton_max}（批次原文 {batch_hanzi} 漢字，上限為批次漢字除以 160 夾在 250 到 450），請刪次要支線與修飾後重交，程式不會截斷內容"
+        ));
+    }
+    check_foreign("skeleton 骨架", &entries.skeleton, batch_text, &mut errors);
     check_field(
         "breakpoint 篇章斷點",
         &entries.breakpoint,
-        FIELD_MAX_HANZI,
+        field_max,
         batch_text,
         &mut errors,
     );
     check_field(
         "motif 母題",
         &entries.motif,
-        FIELD_MAX_HANZI,
+        field_max,
         batch_text,
         &mut errors,
     );
     check_field(
         "mirror 鏡像",
         &entries.mirror,
-        FIELD_MAX_HANZI,
+        field_max,
         batch_text,
         &mut errors,
     );
     check_field(
         "callback 回扣",
         &entries.callback,
-        FIELD_MAX_HANZI,
+        field_max,
         batch_text,
         &mut errors,
     );
     check_field(
         "doubts 疑點",
         &entries.doubts,
-        FIELD_MAX_HANZI,
+        field_max,
         batch_text,
         &mut errors,
     );
@@ -668,13 +680,25 @@ mod tests {
     #[test]
     fn skeleton_over_limit_errors_without_truncation() {
         let mut entries = sample();
-        entries.skeleton = "字".repeat(SKELETON_MAX_HANZI + 1);
+        entries.skeleton = "字".repeat(251);
         let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT).unwrap_err();
         let message = format!("{err:#}");
-        assert!(message.contains("超過上限 250"), "{message}");
+        assert!(message.contains("超過本批上限 250"), "{message}");
         assert!(message.contains("不會截斷"), "{message}");
         // 原文不被程式截斷。
-        assert_eq!(text::hanzi_count(&entries.skeleton), SKELETON_MAX_HANZI + 1);
+        assert_eq!(text::hanzi_count(&entries.skeleton), 251);
+    }
+
+    #[test]
+    fn skeleton_limit_scales_with_batch_size() {
+        // 短章網文批次約 4 萬漢字維持 250，長章書放大，450 封頂。
+        assert_eq!(skeleton_limit(39_627), 250);
+        assert_eq!(skeleton_limit(48_260), 301);
+        assert_eq!(skeleton_limit(61_851), 386);
+        assert_eq!(skeleton_limit(200_000), 450);
+        assert_eq!(skeleton_limit(1_000), 250);
+        assert_eq!(field_limit(39_627), 400);
+        assert_eq!(field_limit(200_000), 450);
     }
 
     #[test]

@@ -120,7 +120,7 @@ staging/                      未發布候選檔，含 L1_batch_XXX.entries.json
 
 骨架歸因紀律：每句只寫一個事件並標章號範圍，禁止跨事件合併主語，禁止把不同對象的行動壓成一句。
 
-條目契約：`staging/L1_batch_XXX.entries.json` 欄位為 batch、title、skeleton、breakpoint、motif、mirror、callback、quotes（text、chapter、speaker、context、purpose）、exits（id、name、chapter、kind、permanent、leave_stage）、doubts、state（meta、recap、motifs、active、threads）、delta（既有紀錄結構陣列）。未知欄位與缺欄位直接報錯。組裝前先 s2tw 正規化並回寫條目，簡繁混雜在此收斂。源頭驗證一次列齊全部問題：骨架上限 250 漢字、其他敘述欄位上限 400 漢字、title 上限 40 字、state 每項與 delta note 上限 40 字，超限報錯給具體指示，程式不截斷內容。分析文字混入非中文詞條報錯，例外只有證據標籤與模板詞、全大寫縮寫、本批原文實際出現的專名，框架不硬編碼題材詞彙。引文原句不做詞條檢查，只轉字形與批次原文逐字對齊。context、exits.kind、threads.status 為枚舉，值錯誤報錯。`novel-reader entries <N>` 可單獨組裝，`verify` 有條目時一律先組裝再驗證。
+條目契約：`staging/L1_batch_XXX.entries.json` 欄位為 batch、title、skeleton、breakpoint、motif、mirror、callback、quotes（text、chapter、speaker、context、purpose）、exits（id、name、chapter、kind、permanent、leave_stage）、doubts、state（meta、recap、motifs、active、threads）、delta（既有紀錄結構陣列）。未知欄位與缺欄位直接報錯。組裝前先 s2tw 正規化並回寫條目，簡繁混雜在此收斂。源頭驗證一次列齊全部問題：骨架上限與批次原文漢字數連動，上限為批次漢字除以 160 夾在 250 到 450，短章網文批次約 4 萬字維持 250，長章書放大，派發 brief 寫明本批上限。其他敘述欄位上限 400 漢字，骨架上限放大時不低於骨架、title 上限 40 字、state 每項與 delta note 上限 40 字，超限報錯給具體指示，程式不截斷內容。分析文字混入非中文詞條報錯，例外只有證據標籤與模板詞、全大寫縮寫、本批原文實際出現的專名，框架不硬編碼題材詞彙。引文原句不做詞條檢查，只轉字形與批次原文逐字對齊。context、exits.kind、threads.status 為枚舉，值錯誤報錯。`novel-reader entries <N>` 可單獨組裝，`verify` 有條目時一律先組裝再驗證。
 
 舊 MD 直寫處置：明確廢棄為提交路徑，prompt、派發 brief 與 orchestrate 只認條目。verify 無條目但有舊三檔時保留相容讀取並印 LEGACY 提示，僅供已在 staging 的舊候選續跑，避免在途批次被迫重寫。理由是雙軌提交會讓真相來源分裂，組裝產物與手寫 MD 互相覆寫，格式保證失效。相容讀取是單向的，舊候選發布後下一批即走條目，不留長期雙軌。
 
