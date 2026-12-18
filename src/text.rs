@@ -32,7 +32,61 @@ fn restore_overconverted(s: String) -> String {
         .replace("剋制", "克制")
         .replace("執唸", "執念")
         .replace("幹擾", "干擾");
-    restore_prohibition(&s)
+    restore_generic_phrases(&restore_prohibition(&s))
+}
+
+/// 通用詞組補死，只認通用語文規則，不涉及任何作品專名。
+/// 顏色字加發是髮色寫法，s2tw 詞典只認常見色，紫發、橘發等
+/// 冷門色會誤留發，轉換後依顏色字還原為髮，顏色加色加發
+/// （栗色發、雙色發）同理。發後接動詞詞素者是發作、發熱、
+/// 發酵、發芽、發白等動詞或狀態變化用法，不誤改。出發、發生、
+/// 發現的前字非顏色字，本就不受影響。
+/// 鐵煉指鎖鏈時是鐵鍊的誤字，後接成、製等冶煉語境不誤改。
+/// 短版指弱點時是短板的同音誤字，後接衣物、影音書籍等短版
+/// 修飾對象時是短版的正常用法，不誤改。
+fn restore_generic_phrases(s: &str) -> String {
+    const HAIR_COLORS: &str =
+        "黑白紅橙黃綠青藍紫粉灰棕金銀橘褐栗翠碧朱丹緋蒼雪霜櫻桃彩墨赭黛絳玄皂縞茶咖啡奶酒麻";
+    // 發後接這些字是動詞或狀態變化，不是髮色。
+    const FA_VERB_NEXT: &str = "生現出展動起行布表揮作威難配落揚洩泄明覺掘熱光亮抖顫冷燙汗怒火飆瘋狂傻呆愣懵昏暈愁慌急忙笑叫喊問話誓願財福達言音酵霉黴炎燒育芽酸臭甜苦辣麻痛癢腫脹暗膩睏困倦春情騷浪跡漲跌給往到去來回送射放售賣聲力功勁狠函信電獎薪黑白紅橙黃綠青藍紫粉灰棕金銀";
+    const SHORT_VERSION_WORDS: [&str; 24] = [
+        "外套", "上衣", "洋裝", "西裝", "運動", "牛仔", "連衣", "針織", "影片", "電影", "小說",
+        "故事", "戲劇", "漫畫", "動畫", "音樂", "歌曲", "遊戲", "課程", "報告", "簡報", "版本",
+        "設計", "款式",
+    ];
+    let mut chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        match chars[i] {
+            '發' => {
+                let prev2 = i.checked_sub(2).map(|p| chars[p]);
+                let hair = prev.is_some_and(|p| HAIR_COLORS.contains(p))
+                    || (prev == Some('色')
+                        && prev2
+                            .is_some_and(|p| HAIR_COLORS.contains(p) || "雙異雜多".contains(p)));
+                if hair && !next.is_some_and(|n| FA_VERB_NEXT.contains(n)) {
+                    chars[i] = '髮';
+                }
+            }
+            '煉' if prev == Some('鐵') => {
+                if !next.is_some_and(|n| "成製造術法功丹器鋼".contains(n)) {
+                    chars[i] = '鍊';
+                }
+            }
+            '版' if prev == Some('短') => {
+                let next_word: String = chars[i + 1..].iter().take(2).collect();
+                let short_version = next
+                    .is_some_and(|n| "的衣褲裙鞋帽襪袖套裝篇章文劇書髮".contains(n))
+                    || SHORT_VERSION_WORDS.contains(&next_word.as_str());
+                if !short_version {
+                    chars[i] = '板';
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.into_iter().collect()
 }
 
 /// 禁止義不准還原。簡體准同時對應准許的准與準確的準，s2tw
@@ -397,6 +451,62 @@ mod tests {
         );
         // 還原後冪等，再轉一次不變。
         for source in ["干扰信号", "不准说话", "说不准明天", "不准确"] {
+            let once = clean(source);
+            assert_eq!(clean(&once), once);
+        }
+    }
+
+    #[test]
+    fn generic_phrase_fixes_cover_rare_colors_and_homophones() {
+        // 冷門色加發是髮色，簡體輸入與已誤寫的繁體都還原為髮。
+        assert_eq!(
+            clean("紫发少女，橘发少年，粉发，棕发，青发，橙发，褐发，栗发"),
+            "紫髮少女，橘髮少年，粉髮，棕髮，青髮，橙髮，褐髮，栗髮"
+        );
+        assert_eq!(
+            clean("翠发，樱发，彩发，咖啡发少女，亚麻发少女，栗色发少女，双色发少女"),
+            "翠髮，櫻髮，彩髮，咖啡髮少女，亞麻髮少女，栗色髮少女，雙色髮少女"
+        );
+        assert_eq!(
+            clean("紫發少女，橘發披肩，一頭紫發，紫色發少女"),
+            "紫髮少女，橘髮披肩，一頭紫髮，紫色髮少女"
+        );
+        // 正常動詞用法不誤改，出發、發生、發現與顏色字後的發作、發熱、發光都保持原樣。
+        assert_eq!(
+            clean("出发，发生，发现，发展，发出，脸红发热，红色发光，紫色发亮"),
+            "出發，發生，發現，發展，發出，臉紅發熱，紅色發光，紫色發亮"
+        );
+        assert_eq!(
+            clean("酒发酵，桃发芽，天色发暗，资金发放"),
+            "酒發酵，桃發芽，天色發暗，資金發放"
+        );
+        // 鐵煉指鎖鏈時轉鐵鍊，冶煉語境不誤改。
+        assert_eq!(
+            clean("铁炼锁住，粗铁炼，铁炼声，鐵煉纏身"),
+            "鐵鍊鎖住，粗鐵鍊，鐵鍊聲，鐵鍊纏身"
+        );
+        assert_eq!(
+            clean("铁炼成钢，精铁炼制，铁炼术，鐵鏈鎖住"),
+            "鐵煉成鋼，精鐵煉製，鐵煉術，鐵鏈鎖住"
+        );
+        // 短版指弱點時轉短板，短版修飾衣物與影音書籍時不誤改。
+        assert_eq!(
+            clean("短版明显，他的短版，最大短版，木桶短版效应，补短版"),
+            "短板明顯，他的短板，最大短板，木桶短板效應，補短板"
+        );
+        assert_eq!(
+            clean("短版外套，短版影片，短版小说，短版的影片，短版发型"),
+            "短版外套，短版影片，短版小說，短版的影片，短版髮型"
+        );
+        // 還原後冪等，再轉一次不變。
+        for source in [
+            "紫发少女",
+            "脸红发热",
+            "铁炼锁住",
+            "铁炼成钢",
+            "他的短版",
+            "短版外套",
+        ] {
             let once = clean(source);
             assert_eq!(clean(&once), once);
         }

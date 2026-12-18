@@ -1201,14 +1201,15 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
                 uncovered.join("、")
             )
         };
+        // 標頭上限導向，目標降為參考，避免寫手為貼近目標補解釋回音句。
         let mut pack = format!(
-            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，軟下限 {} 字（低於只警告，禁止回填湊字），上限 {} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
+            "# 段 {} Ch. {}-{} 素材包\n\n上限 {} 字，不超過上限，素材事件寫完停筆，不為貼近目標補評論句。軟下限 {} 字（低於只警告，禁止回填湊字），目標 {} 字僅供參考。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
             segment.segment,
             segment.start,
             segment.end,
-            segment.target_words,
-            segment.min_words,
             segment.max_words,
+            segment.min_words,
+            segment.target_words,
             text,
             coverage
         );
