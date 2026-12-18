@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use crate::config::ResolvedConfig;
 use crate::memory::{MEMORY_PACK, dormant_thread, memory_pack};
 use crate::schema::{
     self, ArcRecord, BatchStatus, EntityRecord, IndexRecord, Manifest, Progress, QuoteRecord,
@@ -24,9 +25,11 @@ fn chapter_total(manifest: &Manifest) -> usize {
     manifest.chapters.len()
 }
 
-fn window_due(manifest: &Manifest, progress: &Progress, end: usize) -> bool {
+fn window_due(cfg: &ResolvedConfig, manifest: &Manifest, progress: &Progress, end: usize) -> bool {
     let window_end = progress.window_end() as usize;
-    end > window_end && (end - window_end >= 300 || end == chapter_total(manifest))
+    end > window_end
+        && (end - window_end >= cfg.state.window_chapters as usize
+            || end == chapter_total(manifest))
 }
 
 pub fn slice_path(i: usize) -> String {
@@ -73,7 +76,7 @@ pub fn verified_through(manifest: &Manifest, progress: &Progress) -> usize {
     end
 }
 
-pub fn status() -> Result<()> {
+pub fn status(cfg: &ResolvedConfig) -> Result<()> {
     let progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let end = verified_through(&manifest, &progress);
@@ -93,7 +96,7 @@ pub fn status() -> Result<()> {
         "chapters": chapter_total(&manifest),
         "verified_through": end,
         "next": next,
-        "window_due": window_due(&manifest, &progress, end),
+        "window_due": window_due(cfg, &manifest, &progress, end),
         "L2": progress.l2,
         "L3": progress.l3,
     });
@@ -102,7 +105,7 @@ pub fn status() -> Result<()> {
 }
 
 /// 印出下一批 L1 的派發參數，調度者不必再從文件拼參數。
-pub fn dispatch(print_output: bool) -> Result<Value> {
+pub fn dispatch(cfg: &ResolvedConfig, print_output: bool) -> Result<Value> {
     let progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let end = verified_through(&manifest, &progress);
@@ -115,7 +118,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
         let data = json!({
             "next": Value::Null,
             "verified_through": end,
-            "window_due": window_due(&manifest, &progress, end),
+            "window_due": window_due(cfg, &manifest, &progress, end),
         });
         if print_output {
             print!("{}", schema::dump(&data));
@@ -166,7 +169,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
     for id in &thread_order {
         let thread = thread_latest[id];
         if matches!(thread.status.as_str(), "未解" | "部分回收")
-            && !dormant_thread(thread, Some(start))
+            && !dormant_thread(&cfg.state, thread, Some(start))
         {
             for entity in &thread.related_entities {
                 if !active_ids.contains(entity) {
@@ -191,6 +194,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
 
     let source_text = schema::read(&format!("batches/batch_{i:03}.txt"))?;
     let pack = memory_pack(
+        &cfg.state,
         &active_ids,
         &entity_rows,
         &thread_rows,
@@ -200,7 +204,7 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
     )?;
     let batch_lines = source_text.lines().count();
     let batch_hanzi = crate::text::hanzi_count(&source_text);
-    let skeleton_max = crate::entries::skeleton_limit(batch_hanzi);
+    let skeleton_max = cfg.l1.skeleton_limit(batch_hanzi);
     let segments = read_segments(&source_text);
     let story_span: Vec<usize> = (start..=stop)
         .filter_map(|n| story_no.get(&n).copied())
@@ -229,13 +233,16 @@ pub fn dispatch(print_output: bool) -> Result<Value> {
          人物與伏筆狀態以記憶包卡片為準，rolling state 只看局勢總覽。\
          實體 ID 優先沿用派發資料 active_entities 的清單，\
          查不到才跑 novel-reader lookup entity 名稱，不要整份 grep index。\
-         第二輪只寫一個條目檔 staging/L1_batch_{i:03}.entries.json，不要手寫 MD，程式組裝切片、state 與 delta。本批骨架上限 {skeleton_max} 漢字，批次原文 {batch_hanzi} 漢字，上限由程式依批次字數給，不要自己猜。\
+         第二輪只寫一個條目檔 staging/L1_batch_{i:03}.entries.json，不要手寫 MD，程式組裝切片、state 與 delta。本批骨架上限 {skeleton_max} 漢字，批次原文 {batch_hanzi} 漢字，preset {}，引文 {} 到 {} 則，上限由程式依批次字數給，不要自己猜。\
          第三輪跑 novel-reader verify {i} --selfcheck 並修正剩餘問題。\
          劇透上限 Ch. {stop}，禁止逐行逐章重讀 batch，不執行 publish。\
          完成後回報已讀章號與 batch 檔最後行號，並附 verify --selfcheck 原始輸出尾段，\
          統計以 verify 輸出為準，不貼正文。",
         segments.len(),
         offsets.join("、"),
+        cfg.preset.name(),
+        cfg.l1.quotes_min,
+        cfg.l1.quotes_max,
     );
     let data = json!({
         "next": {
@@ -299,11 +306,11 @@ pub fn recap() -> Result<usize> {
 }
 
 /// 產出分篇視窗素材，取未定篇區間內每批切片前三行。
-pub fn window() -> Result<()> {
+pub fn window(cfg: &ResolvedConfig) -> Result<()> {
     let progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let end = verified_through(&manifest, &progress);
-    schema::check(window_due(&manifest, &progress, end), "未達分篇視窗")?;
+    schema::check(window_due(cfg, &manifest, &progress, end), "未達分篇視窗")?;
     let start = 1 + progress
         .arcs()
         .iter()
@@ -322,11 +329,11 @@ pub fn window() -> Result<()> {
 }
 
 /// 驗證 staging/arcs.md 分篇表並發布，已定篇章不可改動。
-pub fn arcs() -> Result<()> {
+pub fn arcs(cfg: &ResolvedConfig) -> Result<()> {
     let mut progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let end = verified_through(&manifest, &progress);
-    window()?;
+    window(cfg)?;
     let table = crate::text::normalize(&schema::read("staging/arcs.md")?);
     let old: Vec<ArcRecord> = progress
         .arcs()
@@ -511,7 +518,7 @@ pub fn packet(i: usize) -> Result<()> {
 }
 
 /// 驗證篇章分析格式與錨點，精選引文佔位符以原文複驗後填入並發布。
-pub fn finish(i: usize) -> Result<()> {
+pub fn finish(cfg: &ResolvedConfig, i: usize) -> Result<()> {
     let mut progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let arc = arc(i, &progress)?;
@@ -601,6 +608,7 @@ pub fn finish(i: usize) -> Result<()> {
         last.insert(row.id.clone(), IndexRecord::Thread(row));
     }
     let state = archive(
+        &cfg.state,
         &schema::read("state/rolling_state.md")?,
         &last,
         &BTreeMap::new(),
@@ -790,14 +798,14 @@ pub fn search(start: usize, end: usize, word: &str) -> Result<()> {
 }
 
 /// stages 子命令分派，packet 與 finish 需要篇號參數。
-pub fn run(cmd: &str, arg: Option<usize>) -> Result<()> {
+pub fn run(cfg: &ResolvedConfig, cmd: &str, arg: Option<usize>) -> Result<()> {
     match cmd {
-        "status" => status(),
-        "next" => dispatch(true).map(|_| ()),
-        "window" => window(),
-        "arcs" => arcs(),
+        "status" => status(cfg),
+        "next" => dispatch(cfg, true).map(|_| ()),
+        "window" => window(cfg),
+        "arcs" => arcs(cfg),
         "packet" => packet(arg.ok_or_else(|| anyhow::anyhow!("packet 需要篇號"))?),
-        "finish" => finish(arg.ok_or_else(|| anyhow::anyhow!("finish 需要篇號"))?),
+        "finish" => finish(cfg, arg.ok_or_else(|| anyhow::anyhow!("finish 需要篇號"))?),
         "merge" => merge(),
         "recap" => recap().map(|_| ()),
         other => bail!("未知 stages 子命令 {other}"),

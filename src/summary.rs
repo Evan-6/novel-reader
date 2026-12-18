@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::config::{CheckThresholds, ResolvedConfig, SummaryBudgetConfig};
 use crate::schema::{self, BatchStatus, EntityRecord, SummaryPlan, SummarySegment};
 use crate::text;
 
@@ -134,37 +135,29 @@ fn needs_rewrite(start: u64, end: u64, tail: Option<(u64, u64)>) -> bool {
 
 /// 先按原文估算，再逐段以可用素材封頂，餘額不轉給其他段。
 fn set_budget(
+    cfg: &SummaryBudgetConfig,
     segment: &mut SummarySegment,
     material: u64,
-    ratio: f64,
-    tolerance: f64,
 ) -> Result<()> {
     schema::check(
         material > 0,
         format!("段 {} 沒有可用素材漢字，請核對 L1", segment.segment),
     )?;
-    let cap = ((material as f64 * ratio).floor() as i64).max(1);
+    let cap = ((material as f64 * cfg.material_ratio_cap).floor() as i64).max(1);
     let target = segment.raw_target_words.min(cap);
     segment.material_hanzi = material;
     segment.target_words = target;
-    segment.min_words = py_round(target as f64 * 0.65);
-    segment.max_words = py_round(target as f64 * (1.0 + tolerance));
+    segment.min_words = py_round(target as f64 * cfg.soft_floor_ratio);
+    segment.max_words = py_round(target as f64 * (1.0 + cfg.tolerance));
     Ok(())
 }
 
-pub fn plan(
-    hanzi_per_segment: usize,
-    words_per_segment: usize,
-    material_ratio: f64,
-    tolerance: f64,
-) -> Result<SummaryPlan> {
-    schema::check(hanzi_per_segment >= 1, "每段原文漢字預算至少 1")?;
-    schema::check(words_per_segment >= 1, "每段字數至少 1")?;
-    schema::check(
-        (0.9..=1.2).contains(&material_ratio),
-        "素材倍率須在 0.9 到 1.2 之間",
-    )?;
-    schema::check((0.0..1.0).contains(&tolerance), "容差須在 0 與 1 之間")?;
+pub fn plan(cfg: &ResolvedConfig) -> Result<SummaryPlan> {
+    cfg.validate()?;
+    let hanzi_per_segment = cfg.summary.hanzi_per_segment;
+    let words_per_segment = cfg.summary.words_per_segment;
+    let material_ratio = cfg.summary.material_ratio_cap;
+    let tolerance = cfg.summary.tolerance;
 
     // 重跑 plan 前先讀舊 plan，尾段未滿段時新段落需標記重寫。
     let old = if Path::new(PLAN).exists() {
@@ -258,12 +251,13 @@ pub fn plan(
     let mut total_min = 0;
     for segment in &mut data.segments {
         let material = evidence.material_hanzi(segment);
-        set_budget(segment, material, material_ratio, tolerance)?;
+        set_budget(&cfg.summary, segment, material)?;
         total_material += material;
         total_raw += segment.raw_target_words;
         total_min += segment.min_words;
         data.total_target_words += segment.target_words;
     }
+    data.extra.insert("config".to_string(), cfg.snapshot());
     schema::write_document(PLAN, &schema::dump_typed(&data))?;
     println!(
         "{} 段，素材 {total_material} 漢字，原估 {total_raw} 字，總目標 {} 字，軟下限合計 {total_min} 字，覆蓋 Ch. {} - {}（正文 {} 章）",
@@ -368,14 +362,14 @@ struct Duplicate {
 
 /// 段內與相鄰跨段重複偵測。相似度 0.55 以上警告，0.75 以上錯誤。
 /// 正常回扣敘述子句短或措辭不同，不會命中長子句高重疊門檻。
-fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+fn find_duplicates(cfg: &CheckThresholds, segments: &[ParsedSegment]) -> Vec<Duplicate> {
     let mut found = Vec::new();
     let units: Vec<Vec<String>> = segments.iter().map(|s| clauses(&s.body)).collect();
     for (index, segment) in segments.iter().enumerate() {
         for (i, a) in units[index].iter().enumerate() {
             for b in units[index].iter().skip(i + 1) {
                 let score = bigram_dice(a, b);
-                if score >= 0.55 {
+                if score >= cfg.dup_warn_dice {
                     found.push(Duplicate {
                         score,
                         where_: format!(
@@ -395,7 +389,7 @@ fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
             for a in &units[index] {
                 for b in &units[index + 1] {
                     let score = bigram_dice(a, b);
-                    if score >= 0.55 {
+                    if score >= cfg.dup_warn_dice {
                         found.push(Duplicate {
                             score,
                             where_: format!(
@@ -424,7 +418,7 @@ fn find_duplicates(segments: &[ParsedSegment]) -> Vec<Duplicate> {
 /// 實測正常敘述也有命中，只警告不判不合格，逐組人工確認，
 /// 正常推進新事件可保留，複述結論要刪。門檻再低誤報暴增，
 /// 再高墊話全漏，這是校準後的平衡點。
-fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+fn adjacent_warnings(cfg: &CheckThresholds, segments: &[ParsedSegment]) -> Vec<Duplicate> {
     let mut found = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         for pair in sentences(&segment.body).0.windows(2) {
@@ -445,7 +439,7 @@ fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
             let (ga, gb) = (grams(pair[0]), grams(pair[1]));
             let shared = ga.intersection(&gb).count();
             let score = bigram_dice(pair[0], pair[1]);
-            if score >= 0.18 && shared >= 5 {
+            if score >= cfg.adjacent_dice && shared >= cfg.adjacent_shared_bigrams {
                 found.push(Duplicate {
                     score,
                     where_: format!(
@@ -483,7 +477,10 @@ struct NonAdjacentDuplicate {
 /// 且涵蓋率 0.35 以上為強重複，判不合格。同段累積三組
 /// 以上警告同樣判不合格，見 nonadjacent_error_segments。
 /// 門檻經封版與壞版摘要校準，封版只有警告無不合格。
-fn nonadjacent_duplicates(segments: &[ParsedSegment]) -> Vec<NonAdjacentDuplicate> {
+fn nonadjacent_duplicates(
+    cfg: &CheckThresholds,
+    segments: &[ParsedSegment],
+) -> Vec<NonAdjacentDuplicate> {
     let mut found = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         let units = sentences(&segment.body).0;
@@ -497,7 +494,10 @@ fn nonadjacent_duplicates(segments: &[ParsedSegment]) -> Vec<NonAdjacentDuplicat
                     continue;
                 }
                 let (score, shared, coverage) = bigram_stats(first, second);
-                if score >= 0.18 && shared >= 5 && coverage >= 0.25 {
+                if score >= cfg.nonadjacent_dice
+                    && shared >= cfg.nonadjacent_shared_bigrams
+                    && coverage >= cfg.nonadjacent_coverage
+                {
                     let duplicate = NonAdjacentDuplicate {
                         segment: index + 1,
                         where_: format!(
@@ -510,7 +510,8 @@ fn nonadjacent_duplicates(segments: &[ParsedSegment]) -> Vec<NonAdjacentDuplicat
                         coverage,
                         first: first.to_string(),
                         second: second.to_string(),
-                        strong: score >= 0.28 && coverage >= 0.35,
+                        strong: score >= cfg.nonadjacent_strong_dice
+                            && coverage >= cfg.nonadjacent_strong_coverage,
                     };
                     match &best {
                         Some(old) if old.score >= score => {}
@@ -529,14 +530,17 @@ fn nonadjacent_duplicates(segments: &[ParsedSegment]) -> Vec<NonAdjacentDuplicat
 /// 同段累積三組以上非相鄰句警告的段落，逐段回傳段號與組數。
 /// 單組弱重疊可為正常回扣，同段反覆出現代表段內複述成串，
 /// 整段判不合格須重排刪複述。
-fn nonadjacent_error_segments(found: &[NonAdjacentDuplicate]) -> Vec<(usize, usize)> {
+fn nonadjacent_error_segments(
+    cfg: &CheckThresholds,
+    found: &[NonAdjacentDuplicate],
+) -> Vec<(usize, usize)> {
     let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
     for duplicate in found {
         *counts.entry(duplicate.segment).or_default() += 1;
     }
     counts
         .into_iter()
-        .filter(|(_, count)| *count >= 3)
+        .filter(|(_, count)| *count >= cfg.nonadjacent_fail_groups)
         .collect()
 }
 
@@ -545,7 +549,10 @@ fn nonadjacent_error_segments(found: &[NonAdjacentDuplicate]) -> Vec<(usize, usi
 /// 分句，避免正常承接被誤報。分句去標點至少 6 字，共享 bigram
 /// 至少三個、Dice 0.25 以上且較短分句被涵蓋三成以上才警告。
 /// 語意換說法而字面重疊低的回音仍靠審核，程式只警告不判不合格。
-fn intra_sentence_echo_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
+fn intra_sentence_echo_warnings(
+    cfg: &CheckThresholds,
+    segments: &[ParsedSegment],
+) -> Vec<Duplicate> {
     let normalize = |s: &str| -> String {
         strip_citations(s)
             .chars()
@@ -574,7 +581,10 @@ fn intra_sentence_echo_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
                     let score = bigram_dice(first, second);
                     let containment =
                         shared as f64 / first_grams.len().min(second_grams.len()).max(1) as f64;
-                    if shared >= 3 && score >= 0.25 && containment >= 0.30 {
+                    if shared >= cfg.clause_echo_shared_bigrams
+                        && score >= cfg.clause_echo_dice
+                        && containment >= cfg.clause_echo_containment
+                    {
                         let duplicate = Duplicate {
                             score,
                             where_: format!(
@@ -1285,7 +1295,7 @@ fn sentences(body: &str) -> (Vec<&str>, Option<&'static str>) {
     (result, error)
 }
 
-fn syntax_issues(segments: &[ParsedSegment]) -> Vec<SyntaxIssue> {
+fn syntax_issues(cfg: &CheckThresholds, segments: &[ParsedSegment]) -> Vec<SyntaxIssue> {
     let mut issues = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         for (p, paragraph) in segment.body.split("\n\n").enumerate() {
@@ -1307,7 +1317,7 @@ fn syntax_issues(segments: &[ParsedSegment]) -> Vec<SyntaxIssue> {
             }
             // 前後句有共同事件詞，中間句完全脫離時提示審核，不推斷主語。
             for w in units.windows(3) {
-                if bigram_dice(w[0], w[2]) >= 0.18
+                if bigram_dice(w[0], w[2]) >= cfg.adjacent_dice
                     && bigram_dice(w[0], w[1]) == 0.0
                     && bigram_dice(w[1], w[2]) == 0.0
                 {
@@ -1423,11 +1433,11 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
     Ok(0)
 }
 
-pub fn check_summary(file: &str, plan_path: &str) -> Result<i32> {
+pub fn check_summary(cfg: &ResolvedConfig, file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?;
     let evidence = Evidence::load(&data)?;
-    validate(&data, &content, &evidence)
+    validate(&plan_config(cfg, &data), &data, &content, &evidence)
 }
 
 /// 引註驗證。帶引註的文件是驗證態，每句必須以句末章號引註結尾，
@@ -1554,9 +1564,11 @@ fn citations_sidecar(parsed: &[ParsedSegment]) -> String {
 /// 避免逼寫手回填湊字。災難性底線為目標 30% 與 50 漢字取較嚴者，
 /// 但絕對值不超過軟下限，目標本身很小的尾段不被絕對值反噬。
 /// 低於底線判不合格，防標題式偷懶與輸出截斷。上限維持不合格。
-fn hard_floor(target_words: i64, soft_min: i64) -> i64 {
-    let proportional = py_round(target_words as f64 * 0.30);
-    proportional.max(50.min(soft_min)).max(1)
+fn hard_floor(cfg: &SummaryBudgetConfig, target_words: i64, soft_min: i64) -> i64 {
+    let proportional = py_round(target_words as f64 * cfg.hard_floor_ratio);
+    proportional
+        .max(cfg.hard_floor_min_hanzi.min(soft_min))
+        .max(1)
 }
 
 #[derive(Debug, PartialEq)]
@@ -1567,10 +1579,16 @@ enum LengthVerdict {
     AboveMax,
 }
 
-fn length_verdict(words: i64, target_words: i64, soft_min: i64, max_words: i64) -> LengthVerdict {
+fn length_verdict(
+    cfg: &SummaryBudgetConfig,
+    words: i64,
+    target_words: i64,
+    soft_min: i64,
+    max_words: i64,
+) -> LengthVerdict {
     if words > max_words {
         LengthVerdict::AboveMax
-    } else if words < hard_floor(target_words, soft_min) {
+    } else if words < hard_floor(cfg, target_words, soft_min) {
         LengthVerdict::BelowFloor
     } else if words < soft_min {
         LengthVerdict::SoftWarning
@@ -1579,7 +1597,21 @@ fn length_verdict(words: i64, target_words: i64, soft_min: i64, max_words: i64) 
     }
 }
 
-fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i32> {
+/// plan 內有設定快照時以快照為準，鎖住產 plan 當時參數。
+/// 舊 plan 無快照，退回本次 CLI 解算設定，相容讀取不破壞。
+fn plan_config(fallback: &ResolvedConfig, data: &SummaryPlan) -> ResolvedConfig {
+    data.extra
+        .get("config")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| fallback.clone())
+}
+
+fn validate(
+    cfg: &ResolvedConfig,
+    data: &SummaryPlan,
+    content: &str,
+    evidence: &Evidence,
+) -> Result<i32> {
     let content = content.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
     // U+FFFD gate 先跑，結構錯誤擋下之前也給明確文字遺失訊息。
@@ -1606,7 +1638,13 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
         let words = text::hanzi_count(&got.body);
         let min_words = segment.min_words;
         let max_words = segment.max_words;
-        let verdict = length_verdict(words as i64, segment.target_words, min_words, max_words);
+        let verdict = length_verdict(
+            &cfg.summary,
+            words as i64,
+            segment.target_words,
+            min_words,
+            max_words,
+        );
         let good = !got.body.is_empty()
             && !got.body.lines().any(|l| l.trim_start().starts_with('#'))
             && got.start == segment.start
@@ -1619,7 +1657,7 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
             got.start,
             got.end,
             segment.target_words,
-            hard_floor(segment.target_words, min_words),
+            hard_floor(&cfg.summary, segment.target_words, min_words),
             if good { "" } else { " 不合格" }
         );
         if verdict == LengthVerdict::SoftWarning {
@@ -1656,10 +1694,10 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
     // 品質檢查，段內與跨段重複、譯名變體、轉換殘留。
     // 重複相似度 0.75 以上與譯名變體、轉換殘留為不合格，
     // 0.55 到 0.75 為警告，提示人工確認是否為正常回扣。
-    let duplicates = find_duplicates(&parsed);
+    let duplicates = find_duplicates(&cfg.check, &parsed);
     let (mut dup_errors, mut dup_warnings) = (0usize, 0usize);
     for dup in &duplicates {
-        if dup.score >= 0.75 {
+        if dup.score >= cfg.check.dup_fail_dice {
             dup_errors += 1;
             println!(
                 "重複不合格 {} 相似度 {:.2}「{}」與「{}」",
@@ -1677,7 +1715,7 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
         ok = false;
     }
     // 相鄰句墊話只警告不判不合格，逐組確認是否複述結論。
-    let adjacent = adjacent_warnings(&parsed);
+    let adjacent = adjacent_warnings(&cfg.check, &parsed);
     for dup in &adjacent {
         println!(
             "相鄰句墊話警告 {} 相似度 {:.2}「{}」與「{}」",
@@ -1685,7 +1723,7 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
         );
     }
     // 同句分句頭尾回音只警告，逐組確認後分句是否只是重述前分句。
-    let intra_echo = intra_sentence_echo_warnings(&parsed);
+    let intra_echo = intra_sentence_echo_warnings(&cfg.check, &parsed);
     for dup in &intra_echo {
         println!(
             "同句分句回音警告 {} 相似度 {:.2}「{}」與「{}」",
@@ -1694,8 +1732,8 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
     }
     // 同段非相鄰句複述分級，單組強重複或同段累積三組以上
     // 警告判不合格，其餘逐組警告確認是否為正常回扣。
-    let nonadjacent = nonadjacent_duplicates(&parsed);
-    let nonadjacent_errors = nonadjacent_error_segments(&nonadjacent);
+    let nonadjacent = nonadjacent_duplicates(&cfg.check, &parsed);
+    let nonadjacent_errors = nonadjacent_error_segments(&cfg.check, &nonadjacent);
     let strong_nonadjacent = nonadjacent.iter().filter(|dup| dup.strong).count();
     for dup in &nonadjacent {
         println!(
@@ -1732,7 +1770,7 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
     }
     // 結構錯誤阻擋發布，語意連貫性只提示審核。
     let mut syntax_warnings = 0usize;
-    for issue in syntax_issues(&parsed) {
+    for issue in syntax_issues(&cfg.check, &parsed) {
         if issue.error {
             ok = false;
             println!(
@@ -1912,18 +1950,28 @@ fn require_review_credential() -> Result<()> {
 /// 摘要組裝統一走程式：讀 staging/summary_segments/segment_*.md 分段檔，
 /// 依 plan 段序組裝、正規化標題與字形、段間空一行，寫入 accepted/summary.md。
 /// 子代理只寫分段內容，不手拼整份摘要。分段檔可含或不含標題行。
-pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
+pub fn assemble(
+    cfg: &ResolvedConfig,
+    plan_path: &str,
+    segments_dir: &str,
+    out: &str,
+) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let mut bodies = Vec::new();
     for segment in &data.segments {
         let path = format!("{segments_dir}/segment_{:03}.md", segment.segment);
         bodies.push(strip_segment_heading(&schema::read(&path)?));
     }
-    publish_summary(&data, bodies, out)
+    publish_summary(cfg, &data, bodies, out)
 }
 
 /// 組裝和修復走相同的分段正規化、證據檢查與寫入流程。
-fn publish_summary(data: &SummaryPlan, bodies: Vec<String>, path: &str) -> Result<i32> {
+fn publish_summary(
+    cfg: &ResolvedConfig,
+    data: &SummaryPlan,
+    bodies: Vec<String>,
+    path: &str,
+) -> Result<i32> {
     require_review_credential()?;
     let evidence = Evidence::load(data)?;
     let mut parts = Vec::new();
@@ -1940,7 +1988,7 @@ fn publish_summary(data: &SummaryPlan, bodies: Vec<String>, path: &str) -> Resul
         ));
     }
     let candidate = parts.join("\n\n") + "\n";
-    let status = validate(data, &candidate, &evidence)?;
+    let status = validate(&plan_config(cfg, data), data, &candidate, &evidence)?;
     if status == 0 {
         // 驗證態與交付態分離：staging 分段檔保留帶引註版供審核，
         // 交付摘要剝除句末引註，引註對映另存 sidecar。
@@ -1973,7 +2021,7 @@ fn strip_segment_heading(raw: &str) -> String {
 }
 
 /// 章號不對時無法判定內容歸屬，禁止按位置重新貼標。
-pub fn fix_summary(file: &str, plan_path: &str) -> Result<i32> {
+pub fn fix_summary(cfg: &ResolvedConfig, file: &str, plan_path: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
     let content = schema::read(file)?.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
@@ -1988,7 +2036,12 @@ pub fn fix_summary(file: &str, plan_path: &str) -> Result<i32> {
                 .all(|(p, s)| (p.start, p.end) == (s.start, s.end)),
         "段數、章號或首段標題異常，請先確認段落歸屬，未覆寫摘要",
     )?;
-    publish_summary(&data, parsed.into_iter().map(|s| s.body).collect(), file)
+    publish_summary(
+        cfg,
+        &data,
+        parsed.into_iter().map(|s| s.body).collect(),
+        file,
+    )
 }
 
 #[cfg(test)]
@@ -2031,17 +2084,33 @@ mod tests {
     fn material_caps_target_and_both_bounds_per_segment() {
         let mut s = segment(1, 1, 1, 20_000);
         s.raw_target_words = 500;
-        set_budget(&mut s, 100, 1.2, 0.1).unwrap();
+        set_budget(&ResolvedConfig::default().summary, &mut s, 100).unwrap();
         assert_eq!((s.target_words, s.min_words, s.max_words), (120, 78, 132));
-        assert_eq!(hard_floor(s.target_words, s.min_words), 50);
-        set_budget(&mut s, 1_000, 1.2, 0.1).unwrap();
+        assert_eq!(
+            hard_floor(
+                &ResolvedConfig::default().summary,
+                s.target_words,
+                s.min_words
+            ),
+            50
+        );
+        set_budget(&ResolvedConfig::default().summary, &mut s, 1_000).unwrap();
         assert_eq!((s.target_words, s.min_words, s.max_words), (500, 325, 550));
-        set_budget(&mut s, 1, 0.9, 0.1).unwrap();
+        set_budget(
+            &{
+                let mut c = ResolvedConfig::default().summary;
+                c.material_ratio_cap = 0.9;
+                c
+            },
+            &mut s,
+            1,
+        )
+        .unwrap();
         assert_eq!((s.target_words, s.min_words, s.max_words), (1, 1, 1));
-        assert!(set_budget(&mut s, 0, 1.2, 0.1).is_err());
+        assert!(set_budget(&ResolvedConfig::default().summary, &mut s, 0).is_err());
         // r10 的合計值作單段上界示例，實際分段會分別取整與封頂。
         s.raw_target_words = 23_735;
-        set_budget(&mut s, 7_694, 1.2, 0.1).unwrap();
+        set_budget(&ResolvedConfig::default().summary, &mut s, 7_694).unwrap();
         assert_eq!(
             (s.target_words, s.min_words, s.max_words),
             (9232, 6001, 10155)
@@ -2143,7 +2212,7 @@ mod tests {
         let segments = parse_segments(
             "## Ch. 1-1\n雷姆靠嗅覺追蹤魔女臭味尋路，鐵球從處刑工具轉為護送武器。兩人救出孩童。雷姆以嗅覺尋回昴，鐵球也從處刑工具轉為護送武器。\n\n## Ch. 2-2\n鐵球也從處刑工具轉為護送武器，眾人回到宅邸休息養傷。\n",
         );
-        let found = find_duplicates(&segments);
+        let found = find_duplicates(&ResolvedConfig::default().check, &segments);
         assert!(
             found
                 .iter()
@@ -2154,7 +2223,7 @@ mod tests {
         let clean = parse_segments(
             "## Ch. 1-1\n昴在王都醒來，遇見銀髮少女，陪她追查徽章下落。\n\n## Ch. 2-2\n昴再次醒來，這回提前布局，拖住刺客等援軍趕到。\n",
         );
-        assert!(find_duplicates(&clean).is_empty());
+        assert!(find_duplicates(&ResolvedConfig::default().check, &clean).is_empty());
     }
 
     #[test]
@@ -2163,12 +2232,15 @@ mod tests {
         let padded = parse_segments(
             "## Ch. 1-1\n銀髮少女與同行的帕克出手救治了他，帕克還勸她接受昴的幫忙，認為昴沒有惡意。銀髮少女原本不願牽連陌生人，是帕克說沒有從昴身上感覺到惡意，她才接受他的協助。\n",
         );
-        assert_eq!(adjacent_warnings(&padded).len(), 1);
+        assert_eq!(
+            adjacent_warnings(&ResolvedConfig::default().check, &padded).len(),
+            1
+        );
         // 正常推進新事件的相鄰句不警告。
         let normal = parse_segments(
             "## Ch. 1-1\n昴在王都醒來，遇見銀髮少女，陪她追查徽章下落。兩人循線前往貧民窟，入夜後抵達贓物庫門前。\n",
         );
-        assert!(adjacent_warnings(&normal).is_empty());
+        assert!(adjacent_warnings(&ResolvedConfig::default().check, &normal).is_empty());
     }
 
     #[test]
@@ -2177,7 +2249,7 @@ mod tests {
         let weak = parse_segments(
             "## Ch. 1-1\n隊長勸旅人接受同行者幫忙，認為對方沒有惡意，旅人仍猶豫不決。城門外商隊排隊等候盤查，雨勢漸大。旅人原本不願牽連陌生人，是隊長說對方沒有惡意，他才接受協助（Ch. 1）。\n",
         );
-        let found = nonadjacent_duplicates(&weak);
+        let found = nonadjacent_duplicates(&ResolvedConfig::default().check, &weak);
         assert_eq!(
             found.len(),
             1,
@@ -2185,19 +2257,19 @@ mod tests {
             found.iter().map(|d| d.score).collect::<Vec<_>>()
         );
         assert!(!found[0].strong);
-        assert!(nonadjacent_error_segments(&found).is_empty());
+        assert!(nonadjacent_error_segments(&ResolvedConfig::default().check, &found).is_empty());
         // 隔一句近乎原句重講，Dice 與涵蓋率都高，判強重複。
         let strong = parse_segments(
             "## Ch. 1-1\n守衛封鎖城門，商隊被擋在城外等候盤查，城主下令開倉放糧。夜裡雨勢漸大，街道積水漫過石階。守衛封鎖城門，商隊被擋在城外等候盤查，民心暫時安定。\n",
         );
-        let found = nonadjacent_duplicates(&strong);
+        let found = nonadjacent_duplicates(&ResolvedConfig::default().check, &strong);
         assert_eq!(found.len(), 1);
         assert!(found[0].strong);
         // 正常推進的非相鄰句不警告，相鄰複述不進本檢查。
         let normal = parse_segments(
             "## Ch. 1-1\n旅人在城外醒來，遇見銀髮少女，陪她追查徽章下落。兩人循線前往貧民窟，入夜後抵達倉庫門前。倉庫裡堆滿木箱，守夜人提燈巡視，遠處傳來鐘聲。\n",
         );
-        assert!(nonadjacent_duplicates(&normal).is_empty());
+        assert!(nonadjacent_duplicates(&ResolvedConfig::default().check, &normal).is_empty());
         // 同段累積三組警告判不合格段，兩組不判。
         let item = |segment: usize| NonAdjacentDuplicate {
             segment,
@@ -2209,7 +2281,10 @@ mod tests {
             strong: false,
         };
         assert_eq!(
-            nonadjacent_error_segments(&[item(2), item(2), item(2), item(3), item(3)]),
+            nonadjacent_error_segments(
+                &ResolvedConfig::default().check,
+                &[item(2), item(2), item(2), item(3), item(3)]
+            ),
             vec![(2, 3)]
         );
     }
@@ -2237,14 +2312,14 @@ mod tests {
         let echo = parse_segments(
             "## Ch. 1-1\n隊長下令全軍撤退，傷員先上車，後衛守住橋口，隊長下令全軍全面撤退。\n",
         );
-        let found = intra_sentence_echo_warnings(&echo);
+        let found = intra_sentence_echo_warnings(&ResolvedConfig::default().check, &echo);
         assert_eq!(found.len(), 1);
         assert!(found[0].where_.contains("同句分句"));
         // 正常推進且分句只共享人名，不警告。
         let normal = parse_segments(
             "## Ch. 1-1\n隊長下令全軍撤退，傷員先上車，後衛守住橋口，斥候回報敵軍尚未追來。\n",
         );
-        assert!(intra_sentence_echo_warnings(&normal).is_empty());
+        assert!(intra_sentence_echo_warnings(&ResolvedConfig::default().check, &normal).is_empty());
     }
 
     #[test]
@@ -2421,32 +2496,53 @@ mod tests {
     #[test]
     fn length_verdict_three_layers() {
         // 目標 500，軟下限 325，底線 max(150, 50) = 150，上限 550。
-        assert_eq!(hard_floor(500, 325), 150);
-        assert_eq!(length_verdict(400, 500, 325, 550), LengthVerdict::Ok);
+        assert_eq!(
+            hard_floor(&ResolvedConfig::default().summary, 500, 325),
+            150
+        );
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 400, 500, 325, 550),
+            LengthVerdict::Ok
+        );
         // 軟下限以下、底線以上，警告通過不擋交付。
         assert_eq!(
-            length_verdict(300, 500, 325, 550),
+            length_verdict(&ResolvedConfig::default().summary, 300, 500, 325, 550),
             LengthVerdict::SoftWarning
         );
         assert_eq!(
-            length_verdict(150, 500, 325, 550),
+            length_verdict(&ResolvedConfig::default().summary, 150, 500, 325, 550),
             LengthVerdict::SoftWarning
         );
         // 底線以下不合格，標題式偷懶與截斷擋下。
         assert_eq!(
-            length_verdict(149, 500, 325, 550),
+            length_verdict(&ResolvedConfig::default().summary, 149, 500, 325, 550),
             LengthVerdict::BelowFloor
         );
-        assert_eq!(length_verdict(12, 500, 325, 550), LengthVerdict::BelowFloor);
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 12, 500, 325, 550),
+            LengthVerdict::BelowFloor
+        );
         // 上限以上不合格。
-        assert_eq!(length_verdict(551, 500, 325, 550), LengthVerdict::AboveMax);
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 551, 500, 325, 550),
+            LengthVerdict::AboveMax
+        );
         // 目標 100，軟下限 65，底線取 50 漢字絕對值，較 30% 嚴。
-        assert_eq!(hard_floor(100, 65), 50);
-        assert_eq!(length_verdict(49, 100, 65, 110), LengthVerdict::BelowFloor);
-        assert_eq!(length_verdict(60, 100, 65, 110), LengthVerdict::SoftWarning);
+        assert_eq!(hard_floor(&ResolvedConfig::default().summary, 100, 65), 50);
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 49, 100, 65, 110),
+            LengthVerdict::BelowFloor
+        );
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 60, 100, 65, 110),
+            LengthVerdict::SoftWarning
+        );
         // 目標很小的尾段，絕對值不超過軟下限，不反噬。
-        assert_eq!(hard_floor(60, 39), 39);
-        assert_eq!(length_verdict(39, 60, 39, 66), LengthVerdict::Ok);
+        assert_eq!(hard_floor(&ResolvedConfig::default().summary, 60, 39), 39);
+        assert_eq!(
+            length_verdict(&ResolvedConfig::default().summary, 39, 60, 39, 66),
+            LengthVerdict::Ok
+        );
     }
 
     #[test]
@@ -2459,11 +2555,20 @@ mod tests {
         let evidence = Evidence::from_records(Vec::new());
         let body = |n: usize| format!("## Ch. 1-1\n{}。\n", "甲".repeat(n));
         // 300 字低於軟下限但高於底線，validate 通過。
-        assert_eq!(validate(&plan, &body(300), &evidence).unwrap(), 0);
+        assert_eq!(
+            validate(&ResolvedConfig::default(), &plan, &body(300), &evidence).unwrap(),
+            0
+        );
         // 100 字低於底線，不合格。
-        assert_eq!(validate(&plan, &body(100), &evidence).unwrap(), 1);
+        assert_eq!(
+            validate(&ResolvedConfig::default(), &plan, &body(100), &evidence).unwrap(),
+            1
+        );
         // 551 字超過上限，不合格。
-        assert_eq!(validate(&plan, &body(551), &evidence).unwrap(), 1);
+        assert_eq!(
+            validate(&ResolvedConfig::default(), &plan, &body(551), &evidence).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -2481,11 +2586,23 @@ mod tests {
         let plan = plan_with(vec![seg]);
         let evidence = Evidence::from_records(Vec::new());
         assert_eq!(
-            validate(&plan, "## Ch. 1-1\n甲乙丙。\n", &evidence).unwrap(),
+            validate(
+                &ResolvedConfig::default(),
+                &plan,
+                "## Ch. 1-1\n甲乙丙。\n",
+                &evidence
+            )
+            .unwrap(),
             0
         );
         assert_eq!(
-            validate(&plan, "## Ch. 1-1\n甲\u{fffd}丙。\n", &evidence).unwrap(),
+            validate(
+                &ResolvedConfig::default(),
+                &plan,
+                "## Ch. 1-1\n甲\u{fffd}丙。\n",
+                &evidence
+            )
+            .unwrap(),
             1
         );
         let parsed = parse_segments("## Ch. 1-1\n甲乙丙。\n");
@@ -2571,12 +2688,19 @@ mod tests {
         let clean = parse_segments(
             "## Ch. 1-1\n希望就在前方。決定已經公布。將軍把信交給她。她說：「別動！等我。」",
         );
-        assert!(!syntax_issues(&clean).iter().any(|i| i.error));
+        assert!(
+            !syntax_issues(&ResolvedConfig::default().check, &clean)
+                .iter()
+                .any(|i| i.error)
+        );
         for bad in ["他說：「快走。", "風起，。", "她回頭）望向城門。"] {
             assert!(
-                syntax_issues(&parse_segments(&format!("## Ch. 1-1\n{bad}")))
-                    .iter()
-                    .any(|i| i.error)
+                syntax_issues(
+                    &ResolvedConfig::default().check,
+                    &parse_segments(&format!("## Ch. 1-1\n{bad}"))
+                )
+                .iter()
+                .any(|i| i.error)
             );
         }
         assert_eq!(
@@ -2584,7 +2708,11 @@ mod tests {
             ["她說：「快走！別回頭。」", "他離開。"]
         );
         let inserted = parse_segments("## Ch. 1-1\n守衛封鎖城門。遠方下起大雪。守衛重新打開城門。");
-        assert!(syntax_issues(&inserted).iter().any(|i| !i.error));
+        assert!(
+            syntax_issues(&ResolvedConfig::default().check, &inserted)
+                .iter()
+                .any(|i| !i.error)
+        );
     }
 
     #[test]
@@ -2753,12 +2881,15 @@ mod tests {
         let normal = parse_segments(
             "## Ch. 1-1\n守衛封城，商隊被擋在城外等候盤查（Ch. 1）。城主下令開倉放糧，民心暫時安定下來（Ch. 1）。\n",
         );
-        assert!(adjacent_warnings(&normal).is_empty());
+        assert!(adjacent_warnings(&ResolvedConfig::default().check, &normal).is_empty());
         // 真墊話帶引註仍抓得到，遮罩不放過複述。
         let padded = parse_segments(
             "## Ch. 1-1\n隊長勸她接受同行者幫忙，認為對方沒有惡意（Ch. 1）。她原本不願牽連陌生人，是隊長說對方沒有惡意，她才接受協助（Ch. 1）。\n",
         );
-        assert_eq!(adjacent_warnings(&padded).len(), 1);
+        assert_eq!(
+            adjacent_warnings(&ResolvedConfig::default().check, &padded).len(),
+            1
+        );
     }
 
     #[test]

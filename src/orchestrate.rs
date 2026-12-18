@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::Path;
 
+use crate::config::ResolvedConfig;
 use crate::schema::{self, BatchStatus};
 use crate::stages;
 
@@ -28,17 +29,17 @@ fn action(
     })
 }
 
-fn window_due(end: u64, window_end: u64, total: u64) -> bool {
-    end > window_end && (end - window_end >= 300 || end == total)
+fn window_due(cfg: &ResolvedConfig, end: u64, window_end: u64, total: u64) -> bool {
+    end > window_end && (end - window_end >= cfg.state.window_chapters || end == total)
 }
 
-pub fn next_action(failed: Option<&str>) -> Result<Value> {
-    let result = decide(failed)?;
+pub fn next_action(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<Value> {
+    let result = decide(cfg, failed)?;
     print!("{}", schema::dump(&result));
     Ok(result)
 }
 
-fn decide(failed: Option<&str>) -> Result<Value> {
+fn decide(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<Value> {
     let progress = schema::current()?;
     let manifest = schema::load_manifest()?;
     let total = manifest.chapters.len() as u64;
@@ -104,7 +105,7 @@ fn decide(failed: Option<&str>) -> Result<Value> {
                 "調度者獨立驗證。WARNING 必須釐清後才以 --ack 確認發布，驗證失敗把錯誤訊息以 novel-reader orchestrate --failed 傳回。",
             ));
         }
-        let data = stages::dispatch(false)?;
+        let data = stages::dispatch(cfg, false)?;
         let next = &data["next"];
         let brief = next["brief"].as_str().unwrap_or_default();
         return Ok(action(
@@ -118,7 +119,7 @@ fn decide(failed: Option<&str>) -> Result<Value> {
     }
 
     let window_end = progress.window_end();
-    if window_due(end, window_end, total) {
+    if window_due(cfg, end, window_end, total) {
         if Path::new("staging/arcs.md").exists() {
             return Ok(action(
                 "L1.5 arcs",
@@ -230,10 +231,10 @@ mod tests {
 
     #[test]
     fn window_due_boundaries() {
-        assert!(!window_due(299, 0, 1000));
-        assert!(window_due(300, 0, 1000));
-        assert!(window_due(100, 0, 100));
-        assert!(!window_due(100, 100, 100));
+        assert!(!window_due(&ResolvedConfig::default(), 299, 0, 1000));
+        assert!(window_due(&ResolvedConfig::default(), 300, 0, 1000));
+        assert!(window_due(&ResolvedConfig::default(), 100, 0, 100));
+        assert!(!window_due(&ResolvedConfig::default(), 100, 100, 100));
     }
 
     #[test]

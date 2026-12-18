@@ -159,7 +159,19 @@ fn pipeline_end_to_end() {
 
     // 分段摘要 plan 與 check
     // fixture 每章約 12 漢字，預算 120 約 10 章一段。
-    let out = run_ok(book, &["summary", "plan", "--hanzi-per-segment", "120"]);
+    let out = run_ok(
+        book,
+        &[
+            "summary",
+            "plan",
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+        ],
+    );
     assert!(out.contains("4 段"), "{out}");
     let plan: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
@@ -290,7 +302,19 @@ fn summary_assemble_normalizes_segments() {
         b1["end"].as_u64().unwrap() as usize,
     );
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
-    run_ok(book, &["summary", "plan", "--hanzi-per-segment", "120"]);
+    run_ok(
+        book,
+        &[
+            "summary",
+            "plan",
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+        ],
+    );
     run_ok(book, &["summary", "material"]);
     let first =
         std::fs::read_to_string(book.join("staging/summary_material/segment_001.md")).unwrap();
@@ -374,9 +398,21 @@ fn summary_assemble_normalizes_segments() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("段 2 缺少"));
     let old_plan = std::fs::read(book.join("staging/summary_plan.json")).unwrap();
     assert!(
-        !run(book, &["summary", "plan", "--hanzi-per-segment", "120"])
-            .status
-            .success()
+        !run(
+            book,
+            &[
+                "summary",
+                "plan",
+                "--hanzi-per-segment",
+                "120",
+                "--words-per-segment",
+                "500",
+                "--skeleton-divisor",
+                "0.3"
+            ]
+        )
+        .status
+        .success()
     );
     assert_eq!(
         std::fs::read(book.join("staging/summary_plan.json")).unwrap(),
@@ -390,6 +426,10 @@ fn summary_assemble_normalizes_segments() {
             "plan",
             "--hanzi-per-segment",
             "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
             "--material-ratio",
             "0.9",
         ],
@@ -611,7 +651,7 @@ fn entries_reject_foreign_tokens_and_overlong_skeleton() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(combined.contains("超過本批上限 300"), "{combined}");
+    assert!(combined.contains("超過本批上限 100"), "{combined}");
     assert!(!book.join("staging/L1_batch_001.md").exists());
 }
 

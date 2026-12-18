@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::config::BatchConfig;
 use crate::schema::{
     BatchRecord, BatchStatus, ChapterRecord, Manifest, Progress, body_from, check, current, digest,
     dump, dump_typed, load_manifest, load_typed, read, write_document,
@@ -134,7 +135,7 @@ fn render(raw: &[char], m: &Manifest, n: usize) -> Result<String> {
 
 /// 批次劃分 DP。在合法邊界上最小化篇幅罰分，尾批一併納入。
 /// 回傳 1-based 含端點的章節區間。
-pub fn groups(lengths: &[usize]) -> Vec<(usize, usize)> {
+pub fn groups(cfg: &BatchConfig, lengths: &[usize]) -> Vec<(usize, usize)> {
     let mut prefix = vec![0usize];
     for len in lengths {
         prefix.push(prefix.last().copied().unwrap_or(0) + len);
@@ -142,13 +143,13 @@ pub fn groups(lengths: &[usize]) -> Vec<(usize, usize)> {
     let mut dp: Vec<(f64, usize)> = vec![(0.0, 0)];
     for j in 1..=lengths.len() {
         let mut best: Option<(f64, usize)> = None;
-        for i in j.saturating_sub(25)..j {
+        for i in j.saturating_sub(cfg.max_chapters)..j {
             let size = prefix[j] - prefix[i];
             // 字數預算優先，章數只是軟偏好。長章書每章可達數萬字，
             // 章數下限若壓過字數，一批會膨脹到數十萬字讀不完。
             // 用相對偏差計價，短章書字數遠低於預算時章數偏好仍有效。
-            let size_dev = (size as f64 - 47500.0) / 47500.0;
-            let count_dev = 20.0 - (j - i) as f64;
+            let size_dev = (size as f64 - cfg.target_hanzi) / cfg.target_hanzi;
+            let count_dev = cfg.target_chapters as f64 - (j - i) as f64;
             let cost = dp[i].0 + size_dev * size_dev * 10000.0 + count_dev * count_dev * 10.0;
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best = Some((cost, i));
@@ -338,7 +339,9 @@ fn extend_progress(progress: &mut Progress, batch_ids: impl Iterator<Item = u64>
 }
 
 /// 連載增量追加。只切新增章節，不動已驗收產物與既有進度狀態。
+#[allow(clippy::too_many_arguments)]
 fn append_import(
+    cfg: &BatchConfig,
     mut m: Manifest,
     raw: &[char],
     mut log: Vec<String>,
@@ -409,7 +412,7 @@ fn append_import(
             .iter()
             .map(|(n, text)| (*n, text.as_str()))
             .collect();
-        for (a, b) in groups(&sizes[old_count..]) {
+        for (a, b) in groups(cfg, &sizes[old_count..]) {
             let start = old_count + a;
             let end = old_count + b;
             let text: String = (start..=end)
@@ -488,6 +491,7 @@ fn append_import(
 
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
+    cfg: &BatchConfig,
     file: &str,
     encoding: &str,
     limit: Option<usize>,
@@ -617,7 +621,7 @@ pub fn prepare(
         "正文章數上限超出來源或範圍內含空章，請調整上限",
     )?;
     if append {
-        return append_import(m, &raw, log, duplicates, gaps, empty, story_count);
+        return append_import(cfg, m, &raw, log, duplicates, gaps, empty, story_count);
     }
     if force {
         if Path::new("progress.json").exists() {
@@ -694,7 +698,7 @@ pub fn prepare(
         write(&format!("chapters/ch_{n:04}.txt"), &text)?;
     }
     let mut exceptions: Vec<Value> = Vec::new();
-    for (i, (a, b)) in groups(&sizes).into_iter().enumerate() {
+    for (i, (a, b)) in groups(cfg, &sizes).into_iter().enumerate() {
         let i = i + 1;
         let text: String = (a..=b)
             .map(|n| read(&format!("chapters/ch_{n:04}.txt")))
@@ -777,13 +781,31 @@ mod tests {
 
     #[test]
     fn groups_splits_even_batches() {
-        assert_eq!(groups(&[]), Vec::<(usize, usize)>::new());
-        assert_eq!(groups(&[1000]), vec![(1, 1)]);
-        assert_eq!(groups(&[2375; 20]), vec![(1, 20)]);
-        assert_eq!(groups(&vec![2375; 40]), vec![(1, 20), (21, 40)]);
-        assert_eq!(groups(&[1900; 25]), vec![(1, 25)]);
+        assert_eq!(
+            groups(&crate::config::ResolvedConfig::default().batch, &[]),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            groups(&crate::config::ResolvedConfig::default().batch, &[1000]),
+            vec![(1, 1)]
+        );
+        assert_eq!(
+            groups(&crate::config::ResolvedConfig::default().batch, &[2375; 20]),
+            vec![(1, 20)]
+        );
+        assert_eq!(
+            groups(
+                &crate::config::ResolvedConfig::default().batch,
+                &vec![2375; 40]
+            ),
+            vec![(1, 20), (21, 40)]
+        );
+        assert_eq!(
+            groups(&crate::config::ResolvedConfig::default().batch, &[1900; 25]),
+            vec![(1, 25)]
+        );
         // 長章書，字數預算優先於章數下限。
-        let long = groups(&[20000; 6]);
+        let long = groups(&crate::config::ResolvedConfig::default().batch, &[20000; 6]);
         assert!(long.iter().all(|(a, b)| (b - a + 1) * 20000 <= 60000));
         assert_eq!(long.last().unwrap().1, 6);
     }

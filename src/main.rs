@@ -1,6 +1,7 @@
 //! novel-reader CLI 入口。單一執行檔，clap subcommands。
 //! 書目錄以 --book 指定或在書目錄內執行，啟動時切換工作目錄。
 
+mod config;
 mod entries;
 mod lookup;
 mod memory;
@@ -26,6 +27,9 @@ struct Cli {
     /// 書目錄，預設目前目錄
     #[arg(long, global = true)]
     book: Option<PathBuf>,
+    /// 密度檔位，compact 150:1、default 90:1、detailed 60:1
+    #[arg(long, global = true, default_value = "default")]
+    preset: String,
     #[command(subcommand)]
     command: Command,
 }
@@ -179,18 +183,21 @@ enum StagesCommand {
 enum SummaryCommand {
     /// 依已驗收章節產出分段摘要計畫
     Plan {
-        /// 每段原文漢字預算，章節邊界對齊
-        #[arg(long = "hanzi-per-segment", default_value_t = 20000)]
-        hanzi_per_segment: usize,
-        /// 每段原估漢字數，實際目標另受段內素材量限制
-        #[arg(long = "words-per-segment", default_value_t = 500)]
-        words_per_segment: usize,
-        /// 段內事件與引文漢字數乘上此倍率即為目標上限（0.9 到 1.2）
-        #[arg(long, default_value_t = 1.2)]
-        material_ratio: f64,
-        /// 上限容差比例，軟下限固定為目標 65%，低於只警告
-        #[arg(long, default_value_t = 0.1)]
-        tolerance: f64,
+        /// 每段原文漢字預算覆寫，章節邊界對齊
+        #[arg(long = "hanzi-per-segment")]
+        hanzi_per_segment: Option<usize>,
+        /// 每段原估漢字數覆寫，實際目標另受段內素材量限制
+        #[arg(long = "words-per-segment")]
+        words_per_segment: Option<usize>,
+        /// 防灌水上限倍率覆寫（0.9 到 1.2），不作產出目標
+        #[arg(long)]
+        material_ratio: Option<f64>,
+        /// 上限容差比例覆寫
+        #[arg(long)]
+        tolerance: Option<f64>,
+        /// 骨架除數覆寫，素材必大於成品仍由啟動檢查把關
+        #[arg(long = "skeleton-divisor")]
+        skeleton_divisor: Option<f64>,
     },
     /// 逐段計漢字並對照計畫容差
     Check {
@@ -269,6 +276,8 @@ enum LookupCommand {
 }
 
 fn run(cli: Cli) -> Result<i32> {
+    let preset = config::Preset::parse(&cli.preset)?;
+    let cfg = config::ResolvedConfig::resolve(preset, &config::Overrides::default())?;
     if let Some(book) = &cli.book {
         std::env::set_current_dir(book)?;
     }
@@ -288,6 +297,7 @@ fn run(cli: Cli) -> Result<i32> {
                 .or(file)
                 .ok_or_else(|| anyhow::anyhow!("缺少來源檔，位置參數或 --input"))?;
             preprocess::prepare(
+                &cfg.batch,
                 &file,
                 &encoding,
                 limit,
@@ -313,7 +323,7 @@ fn run(cli: Cli) -> Result<i32> {
             let batch = batch_flag
                 .or(batch)
                 .ok_or_else(|| anyhow::anyhow!("缺少批號，位置參數或 --batch"))?;
-            verify::verify(batch, selfcheck, fix, publish, repair, &ack)?
+            verify::verify(&cfg, batch, selfcheck, fix, publish, repair, &ack)?
         }
         Command::Entries { batch, batch_flag } => {
             let batch = batch_flag
@@ -327,6 +337,7 @@ fn run(cli: Cli) -> Result<i32> {
             let batch_text = schema::batch_text(record)?;
             let story = entries::story_chapters(&manifest, record.start as i64, record.end as i64);
             for fix in entries::assemble(
+                &cfg.l1,
                 batch,
                 record.start as i64,
                 record.end as i64,
@@ -358,13 +369,13 @@ fn run(cli: Cli) -> Result<i32> {
                     return Ok(0);
                 }
             };
-            stages::run(name, arg)?;
+            stages::run(&cfg, name, arg)?;
         }
         Command::Orchestrate { failed } => {
             for note in prompts::install()? {
                 eprintln!("{note}");
             }
-            orchestrate::next_action(failed.as_deref())?;
+            orchestrate::next_action(&cfg, failed.as_deref())?;
         }
         Command::Summary { command } => match command {
             SummaryCommand::Plan {
@@ -372,19 +383,25 @@ fn run(cli: Cli) -> Result<i32> {
                 words_per_segment,
                 material_ratio,
                 tolerance,
+                skeleton_divisor,
             } => {
-                summary::plan(
-                    hanzi_per_segment,
-                    words_per_segment,
-                    material_ratio,
-                    tolerance,
+                let cfg = config::ResolvedConfig::resolve(
+                    preset,
+                    &config::Overrides {
+                        hanzi_per_segment,
+                        words_per_segment,
+                        material_ratio_cap: material_ratio,
+                        tolerance,
+                        skeleton_divisor,
+                    },
                 )?;
+                summary::plan(&cfg)?;
             }
             SummaryCommand::Check { file, plan, fix } => {
                 if fix {
-                    return summary::fix_summary(&file, &plan);
+                    return summary::fix_summary(&cfg, &file, &plan);
                 }
-                return summary::check_summary(&file, &plan);
+                return summary::check_summary(&cfg, &file, &plan);
             }
             SummaryCommand::Material { plan, out } => {
                 // 舊書直接重做摘要時，也要套用新版寫手與審核規則。
@@ -398,7 +415,7 @@ fn run(cli: Cli) -> Result<i32> {
                 segments,
                 file,
             } => {
-                return summary::assemble(&plan, &segments, &file);
+                return summary::assemble(&cfg, &plan, &segments, &file);
             }
         },
         Command::Lookup { command } => match command {

@@ -5,18 +5,11 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+use crate::config::StateConfig;
 use crate::schema::{self, EntityRecord, ThreadRecord};
 use crate::text::scannable;
 
 pub const MEMORY_PACK: &str = "staging/memory_pack.md";
-// 記憶包卡片上限。80 張約一萬字，夠涵蓋當前篇章人物與未解線索，
-// 再多會稀釋閱讀子代理注意力，省略部分改用 lookup 按需查詢。
-pub const MEMORY_ENTITY_LIMIT: usize = 80;
-pub const MEMORY_THREAD_LIMIT: usize = 80;
-// 未解伏筆最新紀錄距離派發起始章超過此章數即休眠，約 15 批。
-// 休眠伏筆不列清單進記憶包，避免上千條索引提示撐爆上下文。
-// 組裝時以本批原文掃描休眠實體名稱與別名，命中才自動喚醒。
-pub const MEMORY_THREAD_DORMANT_CHAPTERS: usize = 300;
 
 /// 依 id 分組並保留首次出現順序，對齊 Python dict 的插入順序。
 fn group<T>(rows: &[T], id_of: impl Fn(&T) -> &str) -> Vec<(String, Vec<&T>)> {
@@ -35,9 +28,9 @@ fn group<T>(rows: &[T], id_of: impl Fn(&T) -> &str) -> Vec<(String, Vec<&T>)> {
     order
 }
 
-pub fn dormant_thread(thread: &ThreadRecord, start: Option<usize>) -> bool {
+pub fn dormant_thread(cfg: &StateConfig, thread: &ThreadRecord, start: Option<usize>) -> bool {
     match start {
-        Some(start) => start as i64 - thread.chapter as i64 > MEMORY_THREAD_DORMANT_CHAPTERS as i64,
+        Some(start) => start as i64 - thread.chapter as i64 > cfg.dormant_chapters as i64,
         None => false,
     }
 }
@@ -117,12 +110,13 @@ fn awakened_by_text(
 ///
 /// 實體卡取 active_ids 每個實體的最新紀錄，伏筆卡只取未解與
 /// 部分回收者。最新紀錄距離派發起始章超過
-/// MEMORY_THREAD_DORMANT_CHAPTERS 章的伏筆與實體視為休眠，不列清單。
+/// cfg.dormant_chapters 章的伏筆與實體視為休眠，不列清單。
 /// 組裝前以本批原文掃描休眠實體名稱與別名，命中者自動喚醒，
 /// 其綁定的休眠伏筆連帶喚醒，喚醒者優先序最高但仍受卡片上限約束。
 /// 其餘休眠伏筆只留一行統計，靠 lookup 按需查詢。
 /// 回傳統計 Value 供派發輸出組裝，非核心契約檔故保留通用型別。
 pub fn memory_pack(
+    cfg: &StateConfig,
     active_ids: &[String],
     entity_rows: &[EntityRecord],
     thread_rows: &[ThreadRecord],
@@ -143,12 +137,12 @@ pub fn memory_pack(
     let active_threads: Vec<&ThreadRecord> = open_threads
         .iter()
         .copied()
-        .filter(|t| !dormant_thread(t, start_chapter))
+        .filter(|t| !dormant_thread(cfg, t, start_chapter))
         .collect();
     let dormant_threads: Vec<&ThreadRecord> = open_threads
         .iter()
         .copied()
-        .filter(|t| dormant_thread(t, start_chapter))
+        .filter(|t| dormant_thread(cfg, t, start_chapter))
         .collect();
 
     // 休眠實體包含綁定休眠伏筆者，以及最新紀錄久未更新且不在現役清單者。
@@ -161,8 +155,7 @@ pub fn memory_pack(
         .filter(|(id, xs)| {
             !active_ids.contains(id)
                 && start_chapter.is_some_and(|start| {
-                    start as i64 - xs.last().unwrap().chapter as i64
-                        > MEMORY_THREAD_DORMANT_CHAPTERS as i64
+                    start as i64 - xs.last().unwrap().chapter as i64 > cfg.dormant_chapters as i64
                 })
         })
         .map(|(id, _)| id.clone())
@@ -206,7 +199,7 @@ pub fn memory_pack(
     candidates.sort_by_key(|a| std::cmp::Reverse(rank(a)));
     let selected: Vec<String> = candidates
         .iter()
-        .take(MEMORY_ENTITY_LIMIT)
+        .take(cfg.memory_entity_limit)
         .cloned()
         .collect();
     let omitted_entities = candidates.len() - selected.len();
@@ -217,8 +210,8 @@ pub fn memory_pack(
     active_sorted.sort_by_key(|t| std::cmp::Reverse(t.chapter));
     let mut shown_threads: Vec<&ThreadRecord> = awakened_sorted;
     shown_threads.extend(active_sorted);
-    let omitted_threads = shown_threads.len().saturating_sub(MEMORY_THREAD_LIMIT);
-    shown_threads.truncate(MEMORY_THREAD_LIMIT);
+    let omitted_threads = shown_threads.len().saturating_sub(cfg.memory_thread_limit);
+    shown_threads.truncate(cfg.memory_thread_limit);
     let shown_awakened = shown_threads
         .iter()
         .filter(|t| awakened_thread_ids.contains(&t.id))
@@ -347,10 +340,26 @@ mod tests {
     #[test]
     fn dormant_boundary() {
         let old = thread("F001", 100, &["E001"]);
-        assert!(!dormant_thread(&old, None));
-        assert!(!dormant_thread(&old, Some(400)));
-        assert!(dormant_thread(&old, Some(401)));
-        assert!(!dormant_thread(&old, Some(50)));
+        assert!(!dormant_thread(
+            &crate::config::ResolvedConfig::default().state,
+            &old,
+            None
+        ));
+        assert!(!dormant_thread(
+            &crate::config::ResolvedConfig::default().state,
+            &old,
+            Some(400)
+        ));
+        assert!(dormant_thread(
+            &crate::config::ResolvedConfig::default().state,
+            &old,
+            Some(401)
+        ));
+        assert!(!dormant_thread(
+            &crate::config::ResolvedConfig::default().state,
+            &old,
+            Some(50)
+        ));
     }
 
     #[test]
@@ -370,6 +379,7 @@ mod tests {
 
         // 原文命中休眠實體本名，實體與綁定伏筆一併喚醒。
         let hit = memory_pack(
+            &crate::config::ResolvedConfig::default().state,
             &active,
             &entities,
             &threads,
@@ -382,6 +392,7 @@ mod tests {
 
         // 原文只命中共用別名，碰撞忽略，不喚醒休眠實體與伏筆。
         let generic = memory_pack(
+            &crate::config::ResolvedConfig::default().state,
             &active,
             &entities,
             &threads,

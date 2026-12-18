@@ -8,19 +8,10 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::config::L1BudgetConfig;
 use crate::schema;
 use crate::text;
 use crate::verify;
-
-/// 骨架多留約兩成空間給關鍵手段、台詞和驗證結果。只放寬上限，不要求填滿。
-pub fn skeleton_limit(batch_hanzi: usize) -> usize {
-    (batch_hanzi / 128).clamp(300, 550)
-}
-
-/// 母題、鏡像與回扣維持原上限，不隨骨架擴大。
-pub fn field_limit(batch_hanzi: usize) -> usize {
-    (batch_hanzi / 160).clamp(400, 450)
-}
 
 pub fn entries_path(batch: usize) -> String {
     format!("staging/L1_batch_{batch:03}.entries.json")
@@ -247,6 +238,7 @@ pub fn story_chapters(manifest: &schema::Manifest, start: i64, end: i64) -> Vec<
 /// 條目正規化與源頭驗證。字形先轉正體再檢查，簡繁混雜在此收斂。
 /// 所有問題一次列齊，子代理一輪改完，不逐項往返。
 pub fn validate_and_normalize(
+    cfg: &L1BudgetConfig,
     entries: &mut L1Entries,
     batch: usize,
     start: i64,
@@ -285,20 +277,27 @@ pub fn validate_and_normalize(
     entries.callback = line(&entries.callback);
     entries.doubts = line(&entries.doubts);
 
-    if entries.title.chars().count() > 40 {
+    if entries.title.chars().count() > cfg.short_field_max {
         errors.push(format!(
-            "title {} 字，超過上限 40，請精簡為核心事件簡稱",
-            entries.title.chars().count()
+            "title {} 字，超過上限 {}，請精簡為核心事件簡稱",
+            entries.title.chars().count(),
+            cfg.short_field_max
         ));
     }
-    check_field("title", &entries.title, 40, batch_text, &mut errors);
+    check_field(
+        "title",
+        &entries.title,
+        cfg.short_field_max,
+        batch_text,
+        &mut errors,
+    );
     let batch_hanzi = text::hanzi_count(batch_text);
-    let skeleton_max = skeleton_limit(batch_hanzi);
-    let field_max = field_limit(batch_hanzi);
+    let skeleton_max = cfg.skeleton_limit(batch_hanzi);
+    let field_max = cfg.field_limit(batch_hanzi);
     let skeleton_hanzi = text::hanzi_count(&entries.skeleton);
     if skeleton_hanzi > skeleton_max {
         errors.push(format!(
-            "skeleton 骨架 {skeleton_hanzi} 漢字，超過本批上限 {skeleton_max}（批次原文 {batch_hanzi} 漢字，上限為批次漢字除以 128 夾在 300 到 550），請刪次要支線與修飾後重交，程式不會截斷內容"
+            "skeleton 骨架 {skeleton_hanzi} 漢字，超過本批上限 {skeleton_max}（批次原文 {batch_hanzi} 漢字，上限依 preset 骨架係數與批次字數比例浮動），請刪次要支線與修飾後重交，程式不會截斷內容"
         ));
     }
     check_foreign("skeleton 骨架", &entries.skeleton, batch_text, &mut errors);
@@ -363,14 +362,15 @@ pub fn validate_and_normalize(
             ));
         }
         let hanzi = text::hanzi_count(&fragment.text);
-        if hanzi < 8 {
+        if hanzi < cfg.fragment_min_hanzi {
             errors.push(format!(
                 "{field} text 僅 {hanzi} 漢字，須寫一到兩句事件描述，空殼佔位不通過"
             ));
         }
-        if hanzi > 120 {
+        if hanzi > cfg.fragment_max_hanzi {
             errors.push(format!(
-                "{field} text {hanzi} 漢字，超過上限 120，孤立片段只記事件本身"
+                "{field} text {hanzi} 漢字，超過上限 {}，孤立片段只記事件本身",
+                cfg.fragment_max_hanzi
             ));
         }
         check_foreign(
@@ -398,10 +398,12 @@ pub fn validate_and_normalize(
         ));
     }
 
-    if !(3..=8).contains(&entries.quotes.len()) {
+    if !(cfg.quotes_min..=cfg.quotes_max).contains(&entries.quotes.len()) {
         errors.push(format!(
-            "quotes 共 {} 則，須為 3 到 8 則",
-            entries.quotes.len()
+            "quotes 共 {} 則，須為 {} 到 {} 則",
+            entries.quotes.len(),
+            cfg.quotes_min,
+            cfg.quotes_max
         ));
     }
     let mut quote_texts: BTreeSet<String> = BTreeSet::new();
@@ -500,11 +502,12 @@ pub fn validate_and_normalize(
             if !state_ids.insert(item.id.clone()) {
                 errors.push(format!("{field}[{}] id {} 重複", idx + 1, item.id));
             }
-            if item.text.is_empty() || item.text.chars().count() > 40 {
+            if item.text.is_empty() || item.text.chars().count() > cfg.short_field_max {
                 errors.push(format!(
-                    "{field}[{}] text {} 字，須為 1 到 40 字，程式不會截斷",
+                    "{field}[{}] text {} 字，須為 1 到 {} 字，程式不會截斷",
                     idx + 1,
-                    item.text.chars().count()
+                    item.text.chars().count(),
+                    cfg.short_field_max
                 ));
             }
             check_foreign(
@@ -536,11 +539,12 @@ pub fn validate_and_normalize(
                 item.status
             ));
         }
-        if item.text.is_empty() || item.text.chars().count() > 40 {
+        if item.text.is_empty() || item.text.chars().count() > cfg.short_field_max {
             errors.push(format!(
-                "state.threads[{}] text {} 字，須為 1 到 40 字，程式不會截斷",
+                "state.threads[{}] text {} 字，須為 1 到 {} 字，程式不會截斷",
                 idx + 1,
-                item.text.chars().count()
+                item.text.chars().count(),
+                cfg.short_field_max
             ));
         }
         check_foreign(
@@ -561,10 +565,11 @@ pub fn validate_and_normalize(
         };
         if let Some(note) = obj.get("note").and_then(Value::as_str) {
             let note = line(note);
-            if note.chars().count() > 40 {
+            if note.chars().count() > cfg.short_field_max {
                 errors.push(format!(
-                    "{field} note {} 字，超過上限 40，請精簡，程式不會截斷",
-                    note.chars().count()
+                    "{field} note {} 字，超過上限 {}，請精簡，程式不會截斷",
+                    note.chars().count(),
+                    cfg.short_field_max
                 ));
             }
         }
@@ -678,6 +683,7 @@ pub fn render_state(state: &StateEntries) -> String {
 /// 讀條目、驗證正規化、組裝三個候選檔並回寫正規化後條目。
 /// 條目檔是唯一真相來源，組裝產物被手改也會在下次 verify 被覆寫。
 pub fn assemble(
+    cfg: &L1BudgetConfig,
     batch: usize,
     start: i64,
     end: i64,
@@ -691,9 +697,17 @@ format!(
 "{path} 不是合法條目 JSON，請依 prompts/L1_subagent_prompt.md 的條目結構修正欄位名與型別"
 )
 })?;
-    validate_and_normalize(&mut entries, batch, start, end, batch_text, story_chapters)?;
+    validate_and_normalize(
+        cfg,
+        &mut entries,
+        batch,
+        start,
+        end,
+        batch_text,
+        story_chapters,
+    )?;
     let mut delta = entries.delta.clone();
-    let mut delta_fixes = verify::normalize_delta(&mut delta);
+    let mut delta_fixes = verify::normalize_delta(cfg.short_field_max, &mut delta);
     // exits 死亡與永久退場自動同步 delta，缺紀錄補入，章號不一致對齊。
     // 同步結果回寫條目檔，條目仍是唯一真相來源，組裝冪等不重複補。
     let exits: Vec<verify::ExitEntry> = entries
@@ -732,6 +746,7 @@ format!(
 
 /// verify 入口整合：條目是唯一提交來源，缺條目直接報錯。
 pub fn assemble_required(
+    cfg: &L1BudgetConfig,
     batch: usize,
     start: i64,
     end: i64,
@@ -744,7 +759,7 @@ pub fn assemble_required(
             entries_path(batch)
         );
     }
-    for fix in assemble(batch, start, end, batch_text, story_chapters)? {
+    for fix in assemble(cfg, batch, start, end, batch_text, story_chapters)? {
         println!("FIX {fix}");
     }
     Ok(())
@@ -790,7 +805,16 @@ mod tests {
     #[test]
     fn assemble_renders_fixed_template_and_traditional() {
         let mut entries = sample();
-        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap();
+        validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap();
         let slice = render_slice(&entries, 1, 1, 3);
         let lines: Vec<&str> = slice.lines().collect();
         assert_eq!(lines[0], "### [Batch 001 | Ch. 1 - 3 | 風起離別]");
@@ -823,9 +847,18 @@ mod tests {
     fn skeleton_over_limit_errors_without_truncation() {
         let mut entries = sample();
         entries.skeleton = "字".repeat(301);
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        let err = validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap_err();
         let message = format!("{err:#}");
-        assert!(message.contains("超過本批上限 300"), "{message}");
+        assert!(message.contains("超過本批上限 100"), "{message}");
         assert!(message.contains("不會截斷"), "{message}");
         // 原文不被程式截斷。
         assert_eq!(text::hanzi_count(&entries.skeleton), 301);
@@ -833,20 +866,26 @@ mod tests {
 
     #[test]
     fn skeleton_limit_scales_with_batch_size() {
-        assert_eq!(skeleton_limit(39_627), 309);
-        assert_eq!(skeleton_limit(48_260), 377);
-        assert_eq!(skeleton_limit(61_851), 483);
-        assert_eq!(skeleton_limit(200_000), 550);
-        assert_eq!(skeleton_limit(1_000), 300);
-        assert_eq!(field_limit(39_627), 400);
-        assert_eq!(field_limit(200_000), 450);
+        let cfg = crate::config::ResolvedConfig::default();
+        assert_eq!(cfg.l1.skeleton_limit(43_833), 463);
+        assert!(cfg.l1.skeleton_limit(200_000) > 550);
+        assert_eq!(cfg.l1.skeleton_limit(1_000), 100);
     }
 
     #[test]
     fn foreign_tokens_rejected_but_original_proper_name_allowed() {
         let mut entries = sample();
         entries.skeleton = "瘟疫 plague 蔓延，Paths 分岔，Upper清觀失守（Ch. 1）。".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        let err = validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("plague"), "{message}");
         assert!(message.contains("Paths"), "{message}");
@@ -854,7 +893,16 @@ mod tests {
         // 原文實際出現的專名與證據標籤放行。
         let mut entries = sample();
         entries.skeleton = "[FACT] Alice 入城（Ch. 1）。".to_string();
-        validate_and_normalize(&mut entries, 1, 1, 3, "Alice 入城。", &[1]).unwrap();
+        validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            "Alice 入城。",
+            &[1],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -862,14 +910,32 @@ mod tests {
         // 骨架只涵蓋 Ch. 1-2，Ch. 3 靜默漏章被擋。
         let mut entries = sample();
         entries.skeleton = "旅人啟程遠行（Ch. 1-2）。".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        let err = validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("Ch. 3"), "{err:#}");
         // unlinked_fragment 補上孤立章，通過且進切片孤立片段節。
         entries.unlinked_fragments = vec![UnlinkedFragment {
             chapter: 3,
             text: "遠方山村夜裡燃起烽火，守夜人敲鐘示警".to_string(),
         }];
-        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap();
+        validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap();
         let slice = render_slice(&entries, 1, 1, 3);
         assert!(
             slice.contains("- **孤立片段**：\n  - Ch. 3 遠方山村夜裡燃起烽火"),
@@ -877,12 +943,30 @@ mod tests {
         );
         // 空殼佔位不通過。
         entries.unlinked_fragments[0].text = "有事".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        let err = validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("空殼"), "{err:#}");
         // 非正文章不在覆蓋清單內，不要求骨架。
         let mut entries = sample();
         entries.skeleton = "旅人啟程遠行（Ch. 1-2）。".to_string();
-        validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[1, 2]).unwrap();
+        validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[1, 2],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -894,7 +978,16 @@ mod tests {
         let mut entries = sample();
         entries.quotes[0].context = "一般".to_string();
         entries.exits[0].kind = "消失".to_string();
-        let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
+        let err = validate_and_normalize(
+            &crate::config::ResolvedConfig::default().l1,
+            &mut entries,
+            1,
+            1,
+            3,
+            BATCH_TEXT,
+            &[],
+        )
+        .unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("context"), "{message}");
         assert!(message.contains("kind"), "{message}");

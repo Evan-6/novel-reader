@@ -41,10 +41,18 @@ novel-reader orchestrate
 novel-reader verify 1 --repair --publish
 ```
 
-L1 驗收後可產摘要，預設每 20,000 原文漢字先估 500 字，再逐段依可用素材量封頂。
+密度三檔以成品壓縮比為綱，`--preset compact|default|detailed` 全域參數，預設 default。素材必大於成品，骨架係數依乾淨轉換率反推，不逼寫手膨脹湊字。
+
+| 檔位 | 成品壓縮比 | 骨架除數 | 每 20,000 原文漢字成品 | 適用 |
+|---|---|---|---|---|
+| compact | 150:1 | ÷181 | 約 133 字 | 超長注水網文、事件索引 |
+| default | 90:1 | ÷109 | 約 222 字 | 絕大多數長篇劇情回顧 |
+| detailed | 60:1 | ÷72 | 約 333 字 | 高密度輕小說、懸疑、精讀 |
+
+L1 驗收後可產摘要，逐段依可用素材量封頂。
 
 ```bash
-novel-reader summary plan --material-ratio 1.2
+novel-reader summary plan
 novel-reader summary material
 # 依 prompts/summary.md 專用摘要 skill 逐段寫入 staging/summary_segments/
 # 另一名審核子代理依 prompts/summary_review.md 輸出結構化修訂點，寫手辯論後整段重排
@@ -57,7 +65,7 @@ novel-reader summary check --fix
 
 `summary plan` 會列出原估、素材漢字總數、有效目標與軟下限合計。每段 `target_words` 取 `raw_target_words` 和 `floor(material_hanzi × material_ratio)` 的較小值，最少 1 字。倍率預設 1.2，可設 0.9 到 1.2。軟下限為有效目標的 65%，上限預設為有效目標的 110%。例如原估 500 字、事件與引文共 100 漢字，目標為 120 字，參考區間為 78 到 132 字。
 
-`material_hanzi` 只計完整落在段內的骨架事實、引文本身、退場去向及孤立片段。標頭、欄名、引證註記與實體卡都不計。這個數字用來估算篇幅。若重要事件缺少手段、口令或驗證結果，優先定點修復 L1。骨架上限已放寬為每批原文漢字數除以 128，限制在 300 到 550 字，不必填滿。
+`material_hanzi` 只計完整落在段內的骨架事實、引文本身、退場去向及孤立片段。標頭、欄名、引證註記與實體卡都不計。這個數字用來估算篇幅。若重要事件缺少手段、口令或驗證結果，優先定點修復 L1。骨架上限依 preset 骨架係數與批次字數比例浮動，公式值加 15% 容差帶，不用固定常數夾層，不必填滿。
 
 舊計畫仍可讀。升級或修正 L1 後依序重跑 `summary plan` 與 `summary material`，再複核受影響段落。後者同步更新未自訂的模板，自訂檔保留，另存 `.upstream.md` 供比對。
 

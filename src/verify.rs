@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use crate::config::{CheckThresholds, ResolvedConfig, StateConfig};
 use crate::schema::{
     self, Appearance, BatchRecord, BatchStatus, EntityRecord, IndexRecord, Manifest, Progress,
     QuoteRecord, ThreadRecord,
@@ -223,13 +224,17 @@ pub fn delta_schema(
 }
 
 /// rolling state 格式與 ID 檢查，對照 Python 版 state_ids。回傳 state 內全部 ID。
-pub fn state_ids(s: &str, last: &BTreeMap<String, IndexRecord>) -> Result<BTreeSet<String>> {
+pub fn state_ids(
+    cfg: &StateConfig,
+    s: &str,
+    last: &BTreeMap<String, IndexRecord>,
+) -> Result<BTreeSet<String>> {
     let names = ["Meta", "Recap", "Motifs", "Active", "Threads"];
     let letters = ['B', 'R', 'M', 'E', 'F'];
     let line_re =
         Regex::new(r"^- ([BRMEF][0-9]{3,}) (?:\[(未解|部分回收|已解|確認誤導)\] )?(.{1,40})$")
             .expect("狀態正則固定");
-    schema::check(s.len() <= 8192, "狀態超過 8 KiB")?;
+    schema::check(s.len() <= cfg.state_hard_bytes, "狀態超過硬限")?;
     let mut section: Option<&str> = None;
     let mut seen: Vec<&str> = Vec::new();
     let mut ids: BTreeSet<String> = BTreeSet::new();
@@ -301,6 +306,7 @@ fn mentions(text: &str, names: &BTreeSet<String>) -> usize {
 /// rolling state 歸檔精簡，對照 Python 版 archive。
 /// Rust 版 archive 名稱留給發布交易，stages finish 的精簡需求改用本函數。
 pub fn archive_state(
+    cfg: &StateConfig,
     s: &str,
     last: &BTreeMap<String, IndexRecord>,
     appearances: &BTreeMap<String, Appearance>,
@@ -308,7 +314,7 @@ pub fn archive_state(
     batch: usize,
     after_arc: bool,
 ) -> Result<String> {
-    if !after_arc && s.len() <= 7168 {
+    if !after_arc && s.len() <= cfg.state_target_bytes {
         return Ok(s.to_string());
     }
     let secondary: HashSet<&str> = match appearances.get("secondary") {
@@ -353,7 +359,7 @@ pub fn archive_state(
         })
         .collect();
     schema::check(
-        after_arc || kept.len() <= 7168,
+        after_arc || kept.len() <= cfg.state_target_bytes,
         "歸檔後仍超過 7 KiB，請精簡候選狀態",
     )?;
     Ok(kept)
@@ -423,7 +429,7 @@ pub fn same_name_warnings(hist: &[IndexRecord], delta: &[Value]) -> Vec<String> 
 
 /// delta 欄位正規化：欄位順序、型別、同義詞、aliases 去重排序、
 /// note 截斷與字形全由程式修。回傳修正說明。
-pub fn normalize_delta(delta: &mut [Value]) -> Vec<String> {
+pub fn normalize_delta(short_field_max: usize, delta: &mut [Value]) -> Vec<String> {
     let mut fixes: Vec<String> = Vec::new();
     let id_re = Regex::new(r"^([EF])\s*0*(\d+)$").expect("ID 正則固定");
     let entity_id_re = Regex::new(r"^E\s*0*(\d+)$").expect("ID 正則固定");
@@ -549,13 +555,13 @@ pub fn normalize_delta(delta: &mut [Value]) -> Vec<String> {
         }
         // note 超長截斷並提示，子代理不必猜上限。
         if let Some(note) = obj.get("note").and_then(Value::as_str).map(str::to_string)
-            && note.chars().count() > 40
+            && note.chars().count() > short_field_max
         {
             let id = obj.get("id").and_then(Value::as_str).unwrap_or("?");
             fixes.push(format!("{id} note 超 40 字，已截斷，請精簡原意"));
             obj.insert(
                 "note".to_string(),
-                json!(note.chars().take(40).collect::<String>()),
+                json!(note.chars().take(short_field_max).collect::<String>()),
             );
         }
         // 欄位順序重建為契約順序，未知欄位保留在尾端供驗證指出。
@@ -609,7 +615,7 @@ fn normalize_delta_value(value: &mut Value) {
 }
 
 /// 修正條目組裝後 delta 的語意不一致，回傳修正說明清單。
-pub fn fix_staging(batch: usize, repair: bool) -> Result<Vec<String>> {
+pub fn fix_staging(cfg: &ResolvedConfig, batch: usize, repair: bool) -> Result<Vec<String>> {
     let manifest = schema::load_manifest()?;
     let b = manifest.batches.get(batch.wrapping_sub(1));
     let start = b.map(|b| b.start as i64).unwrap_or_default();
@@ -618,7 +624,7 @@ pub fn fix_staging(batch: usize, repair: bool) -> Result<Vec<String>> {
     let mut fixes: Vec<String> = Vec::new();
     // delta 是候選檔且修正涉及任意欄位，保留 Value，hist 改強型別。
     let mut delta = schema::rows("staging/index_delta.jsonl")?;
-    fixes.extend(normalize_delta(&mut delta));
+    fixes.extend(normalize_delta(cfg.l1.short_field_max, &mut delta));
     let hist = load_hist()?;
     // 修復時同 verify_inner，只對照本批之前的 index 歷史，
     // 避免把下游已推進的狀態誤同步回本批 delta。
@@ -1126,6 +1132,7 @@ pub struct MentionHit {
 /// 程式無法消歧，一律忽略不計。出現 3 次以上或出現在章節標題即觸發，
 /// 切片與 delta 均未提及 ID 或名稱才回傳命中。titles 為本批章號與標題清單。
 pub fn mention_cross_check(
+    cfg: &CheckThresholds,
     batch_text: &str,
     titles: &[(i64, String)],
     entities: &[(String, String, BTreeSet<String>)],
@@ -1209,7 +1216,7 @@ pub fn mention_cross_check(
             .map(|(chapter, _)| *chapter)
             .collect();
         let in_title = !title_chapters.is_empty();
-        if counts[idx] < 3 && !in_title {
+        if counts[idx] < cfg.mention_cross_min_count && !in_title {
             continue;
         }
         let mentioned = clean_report.contains(id.as_str())
@@ -1246,6 +1253,7 @@ fn read_or_empty(path: &str) -> Result<String> {
 /// rolling state 歸檔精簡，對照 Python 版 verify_batch.archive。
 /// 超過 7 KiB 或篇章結束後，移除已解伏筆與非現役實體行。
 pub fn archive(
+    cfg: &StateConfig,
     state: &str,
     last: &BTreeMap<String, IndexRecord>,
     appearances: &BTreeMap<String, Appearance>,
@@ -1253,7 +1261,7 @@ pub fn archive(
     batch: usize,
     after_arc: bool,
 ) -> Result<String> {
-    if !after_arc && state.len() <= 7168 {
+    if !after_arc && state.len() <= cfg.state_target_bytes {
         return Ok(state.to_string());
     }
     let mut remove: HashSet<String> = HashSet::new();
@@ -1299,7 +1307,7 @@ pub fn archive(
         })
         .collect();
     schema::check(
-        after_arc || kept.len() <= 7168,
+        after_arc || kept.len() <= cfg.state_target_bytes,
         "歸檔後仍超過 7 KiB，請精簡候選狀態",
     )?;
     Ok(kept)
@@ -1410,22 +1418,29 @@ fn skeleton_event_count(report: &str) -> usize {
 /// 約事件 1.24/萬字、實體 1.43/萬字，低標留緩衝不誤殺
 /// 慢節奏批次。此警告不進 --ack 確認集合，不擋發布，
 /// 驗證者確認無漏記即可發布，漏記則補條目後重跑。
-fn density_warnings(report: &str, entity_records: usize, batch_hanzi: usize) -> Vec<String> {
+fn density_warnings(
+    cfg: &CheckThresholds,
+    report: &str,
+    entity_records: usize,
+    batch_hanzi: usize,
+) -> Vec<String> {
     if batch_hanzi == 0 {
         return Vec::new();
     }
     let mut warnings = Vec::new();
     let events = skeleton_event_count(report);
     let event_density = events as f64 * 10000.0 / batch_hanzi as f64;
-    if event_density < 1.0 {
+    if event_density < cfg.density_skeleton_per_10k {
         warnings.push(format!(
-            "WARNING density:skeleton 本批骨架事件 {events} 條，原文 {batch_hanzi} 漢字，密度 {event_density:.2}/萬字低於低標 1.00/萬字，請核對是否漏記事件。僅警告不擋發布、不需 --ack"
+            "WARNING density:skeleton 本批骨架事件 {events} 條，原文 {batch_hanzi} 漢字，密度 {event_density:.2}/萬字低於低標 {:.2}/萬字，請核對是否漏記事件。僅警告不擋發布、不需 --ack",
+            cfg.density_skeleton_per_10k
         ));
     }
     let entity_density = entity_records as f64 * 10000.0 / batch_hanzi as f64;
-    if entity_density < 1.2 {
+    if entity_density < cfg.density_entities_per_10k {
         warnings.push(format!(
-            "WARNING density:entities 本批實體紀錄 {entity_records} 筆，原文 {batch_hanzi} 漢字，密度 {entity_density:.2}/萬字低於低標 1.20/萬字，請核對是否漏建實體卡或漏記狀態變更。僅警告不擋發布、不需 --ack"
+            "WARNING density:entities 本批實體紀錄 {entity_records} 筆，原文 {batch_hanzi} 漢字，密度 {entity_density:.2}/萬字低於低標 {:.2}/萬字，請核對是否漏建實體卡或漏記狀態變更。僅警告不擋發布、不需 --ack",
+            cfg.density_entities_per_10k
         ));
     }
     warnings
@@ -1433,6 +1448,7 @@ fn density_warnings(report: &str, entity_records: usize, batch_hanzi: usize) -> 
 
 /// 驗證入口。selfcheck 等同先跑 fix 再驗證，對照 Python 版命令列行為。
 pub fn verify(
+    cfg: &ResolvedConfig,
     batch: usize,
     selfcheck: bool,
     fix: bool,
@@ -1440,7 +1456,7 @@ pub fn verify(
     repair: bool,
     ack: &[String],
 ) -> Result<()> {
-    match verify_inner(batch, fix || selfcheck, publish, repair, ack) {
+    match verify_inner(cfg, batch, fix || selfcheck, publish, repair, ack) {
         Err(err) => {
             let message = format!("{err:#}");
             if message.contains("引文無法唯一定位") || message.contains("省略號不完整")
@@ -1469,6 +1485,7 @@ fn record_quote_failure(batch: usize) {
 }
 
 fn verify_inner(
+    cfg: &ResolvedConfig,
     batch: usize,
     fix: bool,
     publish: bool,
@@ -1498,9 +1515,9 @@ fn verify_inner(
     // 條目是唯一提交來源：先驗證組裝三個候選檔，再進驗證。
     // 引文逐字比對在組裝正規化之後做，簡體引文先轉正體與原文對齊。
     let story = crate::entries::story_chapters(&manifest, start, end);
-    crate::entries::assemble_required(batch, start, end, &text_batch, &story)?;
+    crate::entries::assemble_required(&cfg.l1, batch, start, end, &text_batch, &story)?;
     if fix || publish {
-        fix_staging(batch, repair)?;
+        fix_staging(cfg, batch, repair)?;
     }
     let raw = schema::original(&manifest)?;
     let key = format!("L1_batch_{batch:03}.md");
@@ -1529,7 +1546,7 @@ fn verify_inner(
             .map(|m| m.as_str().to_string()),
     );
     let exits = parse_exit_section(&report, &known_for_exits, start, end)?;
-    let mut sync_fixes = normalize_delta(&mut delta);
+    let mut sync_fixes = normalize_delta(cfg.l1.short_field_max, &mut delta);
     sync_fixes.extend(sync_exit_delta(&exits, &mut delta, &hist)?);
     if !sync_fixes.is_empty() {
         sync_fixes.sort();
@@ -1563,13 +1580,17 @@ fn verify_inner(
     }
     let last = delta_schema(&delta, &b, &hist)?;
     let hist_last = last_of(&hist);
-    let next_ids = state_ids(&state, &last)?;
+    let next_ids = state_ids(&cfg.state, &state, &last)?;
     // 修復時現行 rolling state 已是下游批次的狀態，不能拿來當
     // 本批的舊狀態對照，改以本批 state.next 的 ID 集為候選基準。
     let old = if repair {
         next_ids
     } else {
-        state_ids(&schema::read("state/rolling_state.md")?, &hist_last)?
+        state_ids(
+            &cfg.state,
+            &schema::read("state/rolling_state.md")?,
+            &hist_last,
+        )?
     };
     let report_lines: Vec<&str> = report.lines().collect();
     let title_prefix = format!("### [Batch {batch:03} | Ch. {start} - {end} | ");
@@ -1622,6 +1643,7 @@ fn verify_inner(
     // L1 密度低標只警告，不進 warnings 的 --ack 確認集合，
     // 不擋發布。delta 此時已含 exits 自動同步的實體紀錄。
     for warning in density_warnings(
+        &cfg.check,
         &report,
         delta
             .iter()
@@ -1700,7 +1722,7 @@ fn verify_inner(
             appearances.insert(e.clone(), Appearance::Batch(batch as i64));
         }
         if old.contains(e)
-            && (count >= 5 || mentions(&titles_text, names) > 0)
+            && (count >= cfg.check.mention_min_count || mentions(&titles_text, names) > 0)
             && mentions(&clean_report_state, names) == 0
         {
             if !warnings.contains(e) {
@@ -1744,6 +1766,7 @@ fn verify_inner(
         })
         .collect();
     for hit in mention_cross_check(
+        &cfg.check,
         &text_batch,
         &chapter_titles,
         &entities,
@@ -1838,7 +1861,15 @@ fn verify_inner(
         (3..=8).contains(&found.len()) && distinct_starts.len() == found.len(),
         "須有 3–8 則相異引文",
     )?;
-    state = archive_state(&state, &last, &appearances, &manifest, batch, false)?;
+    state = archive_state(
+        &cfg.state,
+        &state,
+        &last,
+        &appearances,
+        &manifest,
+        batch,
+        false,
+    )?;
     if publish {
         let ack_set: BTreeSet<&str> = ack.iter().map(String::as_str).collect();
         let warning_set: BTreeSet<&str> = warnings.iter().map(String::as_str).collect();
@@ -1904,15 +1935,22 @@ mod tests {
         };
         assert_eq!(skeleton_event_count(&report(7)), 7);
         // 10 萬字 7 事件、7 實體，兩項都低於低標，各跳一則警告。
-        let warnings = density_warnings(&report(7), 7, 100_000);
+        let warnings = density_warnings(&ResolvedConfig::default().check, &report(7), 7, 100_000);
         assert_eq!(warnings.len(), 2);
         assert!(warnings.iter().all(|w| w.contains("不需 --ack")));
         // 恰達低標不警告，正常密度不警告。
-        assert!(density_warnings(&report(10), 12, 100_000).is_empty());
-        assert!(density_warnings(&report(13), 15, 100_000).is_empty());
+        assert!(
+            density_warnings(&ResolvedConfig::default().check, &report(10), 12, 100_000).is_empty()
+        );
+        assert!(
+            density_warnings(&ResolvedConfig::default().check, &report(13), 15, 100_000).is_empty()
+        );
         // 只低一項只跳一則。
-        assert_eq!(density_warnings(&report(13), 7, 100_000).len(), 1);
-        assert!(density_warnings(&report(0), 0, 0).is_empty());
+        assert_eq!(
+            density_warnings(&ResolvedConfig::default().check, &report(13), 7, 100_000).len(),
+            1
+        );
+        assert!(density_warnings(&ResolvedConfig::default().check, &report(0), 0, 0).is_empty());
     }
 
     #[test]
@@ -2136,14 +2174,28 @@ mod tests {
         let titles = vec![(1, "初入城".to_string()), (2, "陳長生夜訪".to_string())];
         // 方明出現兩次未達門檻，陳長生只在標題與正文各一次仍觸發。
         let text = "### 第1章 初入城\n方明走來，方明又走。師傅師傅師傅。\n### 第2章 陳長生夜訪\n陳長生推門。\n";
-        let hits = mention_cross_check(text, &titles, &entities, "骨架未點名", &[]);
+        let hits = mention_cross_check(
+            &ResolvedConfig::default().check,
+            text,
+            &titles,
+            &entities,
+            "骨架未點名",
+            &[],
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "E002");
         assert!(hits[0].in_title);
         assert_eq!(hits[0].chapters, vec![2]);
         // 方明第三次出現即達門檻，共用別名師傅碰撞忽略不計入。
         let text3 = "### 第1章 初入城\n方明、方明、方明。\n";
-        let hits = mention_cross_check(text3, &titles[..1], &entities, "骨架未點名", &[]);
+        let hits = mention_cross_check(
+            &ResolvedConfig::default().check,
+            text3,
+            &titles[..1],
+            &entities,
+            "骨架未點名",
+            &[],
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "E001");
         assert_eq!(hits[0].count, 3);
@@ -2155,10 +2207,40 @@ mod tests {
         let entities = vec![entity("E001", "方明", &["小方"])];
         let text = "### 第1章 初入城\n方明方明方明。\n";
         let titles = vec![(1, "初入城".to_string())];
-        assert!(mention_cross_check(text, &titles, &entities, "方明入城", &[]).is_empty());
-        assert!(mention_cross_check(text, &titles, &entities, "E001 入城", &[]).is_empty());
+        assert!(
+            mention_cross_check(
+                &ResolvedConfig::default().check,
+                text,
+                &titles,
+                &entities,
+                "方明入城",
+                &[]
+            )
+            .is_empty()
+        );
+        assert!(
+            mention_cross_check(
+                &ResolvedConfig::default().check,
+                text,
+                &titles,
+                &entities,
+                "E001 入城",
+                &[]
+            )
+            .is_empty()
+        );
         let delta = vec![json!({"record_type": "entity", "id": "E001"})];
-        assert!(mention_cross_check(text, &titles, &entities, "未點名", &delta).is_empty());
+        assert!(
+            mention_cross_check(
+                &ResolvedConfig::default().check,
+                text,
+                &titles,
+                &entities,
+                "未點名",
+                &delta
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2187,7 +2269,7 @@ mod tests {
             json!({"note":"风起了,这是一个超过四十個字的備註內容用來測試截斷功能是否正常運作啊啊啊","chapter":"Ch. 5","status":"死亡","category":"人物","aliases":"小方、阿明、小方","name":"方明","id":"e1","record_type":"實體"}),
             json!({"record_type":"foreshadowing","id":"F1","title":"灯","status":"未回收","chapter":3.0,"related_entities":"E1","note":"來歷"}),
         ];
-        let fixes = normalize_delta(&mut delta);
+        let fixes = normalize_delta(ResolvedConfig::default().l1.short_field_max, &mut delta);
         // 依章號排序，伏筆在前。
         assert_eq!(delta[0]["id"], "F001");
         assert_eq!(delta[0]["status"], "未解");
