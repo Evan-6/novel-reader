@@ -23,11 +23,54 @@ fn normalize_quotes(s: &str) -> String {
 }
 
 /// s2tw 過度轉換還原。克制與執念在臺灣正體本來就寫克與念，
-/// OpenCC 卻轉成剋制與執唸，轉換後還原這類通用詞彙，
-/// 不涉及任何作品專名。相剋與唸書等正確用法不受影響，
-/// 因為還原只認完整的錯誤詞形。
+/// OpenCC 卻轉成剋制與執唸，干擾也會被轉成幹擾，轉換後還原
+/// 這類通用詞彙，不涉及任何作品專名。相剋與唸書等正確用法
+/// 不受影響，因為還原只認完整的錯誤詞形。禁止義不准被轉成
+/// 不準另由 restore_prohibition 依語境還原。
 fn restore_overconverted(s: String) -> String {
-    s.replace("剋制", "克制").replace("執唸", "執念")
+    let s = s
+        .replace("剋制", "克制")
+        .replace("執唸", "執念")
+        .replace("幹擾", "干擾");
+    restore_prohibition(&s)
+}
+
+/// 禁止義不准還原。簡體准同時對應准許的准與準確的準，s2tw
+/// 把禁止義不准說話轉成不準說話，轉換後依通用語文規則還原
+/// 為不准。準確義不準不動，後接確、時、備者是不準確、不準時、
+/// 不準備，程度副詞後與句末謂語是不準的形容詞用法，感知與
+/// 判斷動詞後是不準的結果補語，例如說不準、瞄不準、猜不準。
+/// 其餘不準後接動詞或受詞者為禁止義，統一為不准。
+fn restore_prohibition(s: &str) -> String {
+    // 結果補語前的感知、判斷與動作動詞，V 不準是準確義。
+    // 校、調等字也是學校、強調等名詞或動詞複合詞的尾字，
+    // 不列入，避免學校不准學生這類禁止義被誤留不準。
+    const COMPLEMENT_VERBS: &str = "說瞄猜看聽打射算測估認讀寫拿摸搞弄唱踢投丟抓找對握斷料";
+    // 程度副詞後的不準是形容詞謂語，例如很不準、太不準。
+    const DEGREE: &str = "很太最更極真好麼頗甚愈越";
+    let mut chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len().saturating_sub(1) {
+        if chars[i] != '不' || chars[i + 1] != '準' {
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 2).copied();
+        let accurate = match next {
+            // 不準確、不準時、不準備的準不是禁止義。
+            Some('確' | '時' | '備') => true,
+            // 句末或語氣詞、的之前是不準作謂語或定語的準確義，
+            // 例如這表不準、時間不準了、不準的預測。
+            None => true,
+            Some(c) if "。！？；：，、」』）…了的嗎呢吧啊呀喔哦".contains(c) => {
+                true
+            }
+            _ => prev.is_some_and(|p| DEGREE.contains(p) || COMPLEMENT_VERBS.contains(p)),
+        };
+        if !accurate {
+            chars[i + 1] = '准';
+        }
+    }
+    chars.into_iter().collect()
 }
 
 pub fn clean(s: &str) -> String {
@@ -318,7 +361,7 @@ mod tests {
             ),
             (
                 "说不准明天，瞄不准目标，谁都不准说。",
-                "說不準明天，瞄不準目標，誰都不準說。",
+                "說不準明天，瞄不準目標，誰都不准說。",
             ),
             (
                 "😀白发少年与白髮老人\r\n头发很长",
@@ -329,6 +372,33 @@ mod tests {
             assert_eq!(out, expected);
             assert_eq!(clean(&out), out);
             assert!(conversion_diff(&out, &clean(&out)).is_empty());
+        }
+    }
+
+    #[test]
+    fn generic_phrase_fixes_do_not_overreach() {
+        // 干擾被 s2tw 過度轉成幹擾，簡繁輸入都還原為干擾。
+        assert_eq!(clean("干扰信号"), "干擾信號");
+        assert_eq!(clean("干擾訊號，幹擾訊號"), "干擾訊號，干擾訊號");
+        // 禁止義不准被轉成不準，依語境還原為不准。
+        assert_eq!(
+            clean("不准说话，他不准离开，学校不准学生迟到，不准许，不准喧哗"),
+            "不准說話，他不准離開，學校不准學生遲到，不准許，不准喧譁"
+        );
+        assert_eq!(clean("不準說話，誰都不準說"), "不准說話，誰都不准說");
+        // 準確義與準備義不準不誤改，正常用法保持原樣。
+        assert_eq!(
+            clean("不准确，不准时，不准备，说不准明天，瞄不准目标，猜不准，这表不准，很不准"),
+            "不準確，不準時，不準備，說不準明天，瞄不準目標，猜不準，這表不準，很不準"
+        );
+        assert_eq!(
+            clean("不準確，不準時，不準備，說不準明天"),
+            "不準確，不準時，不準備，說不準明天"
+        );
+        // 還原後冪等，再轉一次不變。
+        for source in ["干扰信号", "不准说话", "说不准明天", "不准确"] {
+            let once = clean(source);
+            assert_eq!(clean(&once), once);
         }
     }
 

@@ -56,13 +56,19 @@ fn old_tail(old: Option<&SummaryPlan>, hanzi_per_segment: usize) -> Option<(u64,
 
 /// 依原文漢字預算切段，累積正文章節，下一章會超預算且本段已達半預算就切。
 /// 本段未達半預算時併入下一章，避免序章等短章自成一段。章節邊界對齊，
-/// 單章超過預算時自成一段。回傳每段的章號與原文漢字數清單。
+/// 單章超過預算時自成一段，但本段原文漢字低於預算一成時不切段，
+/// 下一章即使超過預算也併入本段，短序章不被孤立成一段。尾段低於
+/// 預算一成時併入前段。合併後目標字數由 plan 按合併段的原文漢字
+/// 總量比例計算，密度不變。回傳每段的章號與原文漢字數清單。
 fn segment_story(story: &[(u64, u64)], hanzi_per_segment: u64) -> Vec<Vec<(u64, u64)>> {
+    // 低於預算一成的段落太小，獨立成段只會產出碎片段落。
+    let tiny = |hanzi: u64| hanzi.saturating_mul(10) < hanzi_per_segment;
     let mut segments: Vec<Vec<(u64, u64)>> = Vec::new();
     let mut current: Vec<(u64, u64)> = Vec::new();
     let mut current_hanzi: u64 = 0;
     for &(chapter, hanzi) in story {
         if !current.is_empty()
+            && !tiny(current_hanzi)
             && (hanzi > hanzi_per_segment
                 || (current_hanzi * 2 >= hanzi_per_segment
                     && current_hanzi + hanzi > hanzi_per_segment))
@@ -75,6 +81,18 @@ fn segment_story(story: &[(u64, u64)], hanzi_per_segment: u64) -> Vec<Vec<(u64, 
     }
     if !current.is_empty() {
         segments.push(current);
+    }
+    // 尾段過小併入前段，全書只有一段時保留原樣。
+    while segments.len() >= 2 {
+        let tail_hanzi: u64 = segments[segments.len() - 1]
+            .iter()
+            .map(|(_, hanzi)| hanzi)
+            .sum();
+        if !tiny(tail_hanzi) {
+            break;
+        }
+        let tail = segments.pop().expect("尾段存在");
+        segments.last_mut().expect("前段存在").extend(tail);
     }
     segments
 }
@@ -445,8 +463,21 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// 簡稱判定。短寫法是長寫法去掉中點並統一裡里形後的前綴或
+/// 後綴時，短寫法是簡稱，長寫法是全名，兩者是不同稱呼層級，
+/// 不是同一寫法的異體。專名統一只統一異體寫法，簡稱保持簡稱，
+/// 全名保持全名，不把簡稱升級成全名洗版。無中點全名與有中點
+/// 全名正規化後等長，不算簡稱，漏中點仍補回。
+fn is_short_form(short: &str, full: &str) -> bool {
+    let normalize = |form: &str| form.replace('·', "").replace('裡', "里");
+    let (short, full) = (normalize(short), normalize(full));
+    short.chars().count() < full.chars().count()
+        && (full.starts_with(&short) || full.ends_with(&short))
+}
+
 /// 兩種寫法是否為同一譯名的字形變體。只認長度接近且編輯距離小的
-/// 寫法，描述性別名與全名簡稱不算變體，不會被統一掉。
+/// 寫法，描述性別名與全名簡稱不算變體，不會被統一掉。簡稱與
+/// 全名即使字形相近也不分同組，簡稱的異體寫法只與簡稱本身統一。
 fn name_variant(a: &str, b: &str) -> bool {
     let (la, lb) = (a.chars().count(), b.chars().count());
     la >= 3
@@ -454,6 +485,8 @@ fn name_variant(a: &str, b: &str) -> bool {
         && la.abs_diff(lb) <= 1
         && !a.contains('·')
         && !b.contains('·')
+        && !is_short_form(a, b)
+        && !is_short_form(b, a)
         && a.chars().next() == b.chars().next()
         && edit_distance(a, b) <= 2
 }
@@ -519,6 +552,8 @@ fn dotless_name_groups(records: &[(String, String, String)]) -> Vec<NameGroup> {
 /// 組內含 canonical 名稱或其簡稱時選定 canonical，別名不因
 /// 切片出現次數較高而取代正式名。組內無 canonical 時選定
 /// 寫法以 L1 切片出現次數最高者為準，不硬編碼任何人名。
+/// index alias 中的簡稱與全名是不同稱呼層級，簡稱不與全名
+/// 分同組，只與簡稱本身的異體寫法統一，不升級成全名。
 fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameGroup> {
     let dotless_records: Vec<(String, String, String)> = latest
         .values()
@@ -856,20 +891,31 @@ fn name_variant_hits(content: &str, groups: &[NameGroup]) -> Vec<NameHit> {
                 })
                 .filter(|(_, count)| *count > 0)
                 .collect();
-            let has_wrong = hits.iter().any(|(form, _)| form != &group.chosen);
+            // 簡稱出現不算不統一，簡稱保持簡稱，不要求升級全名。
+            // 全名出現也不算不統一，不要求降級簡稱。
+            let has_wrong = hits.iter().any(|(form, _)| {
+                form != &group.chosen
+                    && !is_short_form(form, &group.chosen)
+                    && !is_short_form(&group.chosen, form)
+            });
             has_wrong.then(|| (group.id.clone(), group.chosen.clone(), hits))
         })
         .collect()
 }
 
 /// 把譯名變體統一為選定寫法。全名含間隔號時不動，
-/// 變體後接間隔號代表全名的一部分，也不替換。
+/// 變體後接間隔號代表全名的一部分，也不替換。簡稱與全名
+/// 互為前綴或後綴短寫法時不替換，簡稱保持簡稱、全名保持
+/// 全名，只統一異體寫法與全名漏中點。
 fn unify_names(content: &str, groups: &[NameGroup]) -> (String, Vec<String>) {
     // 替換表帶組別索引，前綴對齊要查同實體全名是否同段出現。
     let mut replacements: Vec<(usize, &str, &str)> = Vec::new();
     for (index, group) in groups.iter().enumerate() {
         for form in &group.variants {
-            if form != &group.chosen {
+            if form != &group.chosen
+                && !is_short_form(form, &group.chosen)
+                && !is_short_form(&group.chosen, form)
+            {
                 replacements.push((index, form.as_str(), group.chosen.as_str()));
             }
         }
@@ -991,6 +1037,32 @@ fn incomplete_sentences(body: &str) -> Vec<IncompleteSentence> {
 /// 替換字元代表上游文字已遺失，組裝與 check 都不得放行。
 fn replacement_char_count(body: &str) -> usize {
     body.matches('\u{fffd}').count()
+}
+
+/// U+FFFD 替換字元 gate。全文任一處出現即不合格，逐段給位置，
+/// 段外內容出現也報，不讓標題或段外文字繞過檢查。
+fn replacement_char_issues(content: &str, parsed: &[ParsedSegment]) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut in_segments = 0usize;
+    for (index, segment) in parsed.iter().enumerate() {
+        let count = replacement_char_count(&segment.body);
+        in_segments += count;
+        if count > 0 {
+            issues.push(format!(
+                "文字遺失不合格 段 {} Ch. {}-{} 含 {count} 個 U+FFFD 替換字元，整段重排並補回原字後重跑 check",
+                index + 1,
+                segment.start,
+                segment.end
+            ));
+        }
+    }
+    let outside = replacement_char_count(content).saturating_sub(in_segments);
+    if outside > 0 {
+        issues.push(format!(
+            "文字遺失不合格 段外內容含 {outside} 個 U+FFFD 替換字元，補回原字後重跑 check"
+        ));
+    }
+    issues
 }
 
 struct SyntaxIssue {
@@ -1308,6 +1380,11 @@ fn citations_sidecar(parsed: &[ParsedSegment]) -> String {
 fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i32> {
     let content = content.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
+    // U+FFFD gate 先跑，結構錯誤擋下之前也給明確文字遺失訊息。
+    let replacement_issues = replacement_char_issues(&content, &parsed);
+    for issue in &replacement_issues {
+        println!("{issue}");
+    }
     schema::check(
         heading()
             .find(&content)
@@ -1315,7 +1392,7 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
         "首段標題之前有未歸屬內容或缺少標題",
     )?;
     let segments = &data.segments;
-    let mut ok = parsed.len() == segments.len();
+    let mut ok = parsed.len() == segments.len() && replacement_issues.is_empty();
     if !ok {
         println!(
             "段數不符：摘要 {} 段，plan {} 段",
@@ -1403,18 +1480,6 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
                 segment.end,
                 incomplete.paragraph,
                 incomplete.tail
-            );
-        }
-    }
-    for (index, segment) in parsed.iter().enumerate() {
-        let count = replacement_char_count(&segment.body);
-        if count > 0 {
-            ok = false;
-            println!(
-                "文字遺失不合格 段 {} Ch. {}-{} 含 {count} 個替換字元，整段重排並補回原字後重跑 check",
-                index + 1,
-                segment.start,
-                segment.end
             );
         }
     }
@@ -1637,7 +1702,9 @@ mod tests {
 
     #[test]
     fn segment_long_chapters_by_hanzi() {
-        assert_eq!(segment_story(&[(1, 100), (2, 30000)], 20000).len(), 2);
+        // 規格變更，短序章低於預算一成時併入超長下一章，不再孤立成段，
+        // 舊期望兩段改為一段，見 segment_tiny_segments_merged。
+        assert_eq!(segment_story(&[(1, 100), (2, 30000)], 20000).len(), 1);
         // 長章書一章近預算或超預算，逐章成段，不切章中間。
         let story: Vec<(u64, u64)> = vec![(1, 18000), (2, 25000), (3, 11000), (4, 9000)];
         let segments = segment_story(&story, 20000);
@@ -1653,6 +1720,30 @@ mod tests {
         let segments = segment_story(&story, 20000);
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0], vec![(1, 500), (2, 18000)]);
+    }
+
+    #[test]
+    fn segment_tiny_segments_merged() {
+        // 短序章遠低於預算一成，下一章超過預算也合併成一段，
+        // 合併段原文漢字為兩章總和，plan 目標字數按此比例放大。
+        let segments = segment_story(&[(1, 100), (2, 30000)], 20000);
+        assert_eq!(segments, vec![vec![(1, 100), (2, 30000)]]);
+        assert_eq!(
+            segments[0].iter().map(|(_, hanzi)| hanzi).sum::<u64>(),
+            30100
+        );
+        // 恰達預算一成不算過小，超預算下一章照常切段自成一段。
+        let segments = segment_story(&[(1, 2000), (2, 30000)], 20000);
+        assert_eq!(segments.len(), 2);
+        // 本段已達三成預算時，超預算下一章切段，不被短段合併拖長。
+        let segments = segment_story(&[(1, 6000), (2, 30000)], 20000);
+        assert_eq!(segments.len(), 2);
+        // 尾段低於預算一成併入前段，不留碎片尾段。
+        let segments = segment_story(&[(1, 20000), (2, 20000), (3, 1000)], 20000);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1], vec![(2, 20000), (3, 1000)]);
+        // 全書只有過小一段時保留原樣，無前段可併。
+        assert_eq!(segment_story(&[(1, 100)], 20000), vec![vec![(1, 100)]]);
     }
 
     #[test]
@@ -1781,6 +1872,52 @@ mod tests {
     }
 
     #[test]
+    fn short_alias_not_upgraded_to_full_name() {
+        // 簡稱是全名前綴短寫法，與全名不是異體寫法，不分同組。
+        assert!(!name_variant("甲里丙", "甲里丙丁"));
+        assert!(name_variant("甲裡丙", "甲里丙"));
+        let record = |id: &str, name: &str, aliases: Vec<&str>| -> EntityRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "record_type": "entity", "name": name,
+                "aliases": aliases, "chapter": 1, "note": "",
+                "status": "active", "category": "character"
+            }))
+            .unwrap()
+        };
+        // 歐美音譯全名帶中點，alias 登記簡稱與簡稱的裡形異體。
+        // 無中點全名 alias 登記前綴簡稱。
+        let records = [
+            record("E01", "甲里丙丁·戊己", vec!["甲里丙", "甲裡丙"]),
+            record("E02", "甲乙丙丁", vec!["甲乙丙"]),
+        ];
+        let latest: BTreeMap<&str, &EntityRecord> =
+            records.iter().map(|r| (r.id.as_str(), r)).collect();
+        let slices = "甲里丙現身。".repeat(3);
+        let groups = name_groups(latest, &slices);
+        let (out, _) = unify_names(
+            "甲裡丙現身，甲里丙離開，甲里丙丁戊己在旁，甲里丙丁·戊己也在。甲乙丙現身，甲乙丙丁離開。",
+            &groups,
+        );
+        // 簡稱異體統一為簡稱里形，簡稱不升級全名，無中點全名
+        // 漏中點補回，有中點全名保持全名。
+        assert_eq!(
+            out,
+            "甲里丙現身，甲里丙離開，甲里丙丁·戊己在旁，甲里丙丁·戊己也在。甲乙丙現身，甲乙丙丁離開。"
+        );
+        assert!(name_variant_hits(&out, &groups).is_empty());
+        // 選定寫法是簡稱時，全名也不被降級成簡稱。
+        let groups = vec![NameGroup {
+            id: "E03".to_string(),
+            chosen: "甲乙丙".to_string(),
+            variants: vec!["甲乙丙丁".to_string(), "甲乙丙".to_string()],
+        }];
+        let (out, notes) = unify_names("甲乙丙丁現身，甲乙丙離開。", &groups);
+        assert_eq!(out, "甲乙丙丁現身，甲乙丙離開。");
+        assert!(notes.is_empty());
+        assert!(name_variant_hits(&out, &groups).is_empty());
+    }
+
+    #[test]
     fn proper_name_li_unified_with_guard() {
         // 音譯專名裡形統一為里形，二字簡稱只在之字結構替換，
         // 理由裡、由裡面等一般詞彙不誤改。
@@ -1858,6 +1995,29 @@ mod tests {
     fn replacement_chars_counted() {
         assert_eq!(replacement_char_count("甲\u{fffd}\u{fffd}乙。"), 2);
         assert_eq!(replacement_char_count("完整文字。"), 0);
+    }
+
+    #[test]
+    fn replacement_char_gate_fails_validation() {
+        // U+FFFD 出現即不合格，validate 回非零，段外出現也擋。
+        let mut seg = segment(1, 1, 1, 100);
+        seg.target_words = 3;
+        seg.max_words = 10;
+        let plan = plan_with(vec![seg]);
+        let evidence = Evidence::from_records(Vec::new());
+        assert_eq!(
+            validate(&plan, "## Ch. 1-1\n甲乙丙。\n", &evidence).unwrap(),
+            0
+        );
+        assert_eq!(
+            validate(&plan, "## Ch. 1-1\n甲\u{fffd}丙。\n", &evidence).unwrap(),
+            1
+        );
+        let parsed = parse_segments("## Ch. 1-1\n甲乙丙。\n");
+        let issues = replacement_char_issues("\u{fffd}\n## Ch. 1-1\n甲乙丙。\n", &parsed);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].contains("U+FFFD"));
+        assert!(replacement_char_issues("## Ch. 1-1\n甲乙丙。\n", &parsed).is_empty());
     }
 
     #[test]
