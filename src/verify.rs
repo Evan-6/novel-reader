@@ -1062,18 +1062,37 @@ pub fn sync_exit_delta(
             .filter(|category| ["character", "org", "item"].contains(&category.as_str()))
             .or_else(|| hist_template.map(|entity| entity.category.clone()))
             .unwrap_or_else(|| "character".to_string());
-        delta.push(json!({
-            "record_type": "entity",
-            "id": exit.id,
-            "name": name,
-            "aliases": aliases,
-            "category": category,
-            "status": need.create_status,
-            "chapter": exit.chapter,
-            "note": format!("自動同步{}狀態", need.label),
-        }));
+        // 同章死亡後再生活動紀錄已在 delta 時，補入的死亡紀錄須排在
+        // 該同章同 ID 的非死亡紀錄之前，否則穩定排序會讓最終狀態
+        // 看似死亡。同章事件先後以 exits 死亡在再生之前為準。
+        let insert_at = delta
+            .iter()
+            .position(|record| {
+                str_field(record, "id") == exit.id
+                    && int_field(record, "chapter") == Some(exit.chapter)
+                    && !status_matches(record, need.required)
+            })
+            .unwrap_or(delta.len());
+        delta.insert(
+            insert_at,
+            json!({
+                "record_type": "entity",
+                "id": exit.id,
+                "name": name,
+                "aliases": aliases,
+                "category": category,
+                "status": need.create_status,
+                "chapter": exit.chapter,
+                "note": format!("自動同步{}狀態", need.label),
+            }),
+        );
+        // 插入使後方索引位移，已配對索引同步調整。
+        consumed = consumed
+            .into_iter()
+            .map(|idx| if idx >= insert_at { idx + 1 } else { idx })
+            .collect();
         // 新補紀錄已配對本事件，後續同 ID 事件不得再挪用對齊。
-        consumed.insert(delta.len() - 1);
+        consumed.insert(insert_at);
         fixes.push(format!(
             "{} exits {} Ch. {} 缺 delta {} 紀錄，已自動補入",
             exit.id, need.label, exit.chapter, need.create_status
@@ -1935,6 +1954,18 @@ mod tests {
         // 冪等，再同步不重複補。
         assert!(sync_exit_delta(&exits, &mut delta, &[]).unwrap().is_empty());
         assert_eq!(delta.len(), 3);
+    }
+
+    #[test]
+    fn sync_exit_delta_same_chapter_death_before_revival() {
+        // 同章死亡後再生，補入的 dead 須排在同章 active 之前，
+        // 最終狀態才是再生後的 active。
+        let exits = vec![exit_entry("E001", 5, "死亡", false)];
+        let mut delta = vec![entity_record("E001", "active", 5, "同章再生")];
+        let fixes = sync_exit_delta(&exits, &mut delta, &[]).unwrap();
+        assert_eq!(fixes.len(), 1);
+        let statuses: Vec<&str> = delta.iter().map(|x| str_field(x, "status")).collect();
+        assert_eq!(statuses, vec!["dead", "active"]);
     }
 
     #[test]
