@@ -12,18 +12,14 @@ use crate::schema;
 use crate::text;
 use crate::verify;
 
-/// 骨架漢字上限與批次原文漢字數連動。量測三本書，批次漢字中位數
-/// 約 4 萬到 4.8 萬，固定 250 字在長章書常頂到上限擠掉資訊。
-/// 上限為批次漢字除以 160，夾在 250 到 450 之間。短章網文批次
-/// 約 4 萬字維持 250 不變，長章書隨批次放大，450 封頂避免骨架變摘要。
+/// 骨架多留約兩成空間給關鍵手段、台詞和驗證結果。只放寬上限，不要求填滿。
 pub fn skeleton_limit(batch_hanzi: usize) -> usize {
-    (batch_hanzi / 160).clamp(250, 450)
+    (batch_hanzi / 128).clamp(300, 550)
 }
 
-/// 其他敘述欄位上限。母題鏡像回扣不隨事件密度線性成長，維持 400
-/// 擋灌水。但骨架上限放大時欄位上限不低於骨架，避免分析欄比骨架還窄。
+/// 母題、鏡像與回扣維持原上限，不隨骨架擴大。
 pub fn field_limit(batch_hanzi: usize) -> usize {
-    skeleton_limit(batch_hanzi).max(400)
+    (batch_hanzi / 160).clamp(400, 450)
 }
 
 pub fn entries_path(batch: usize) -> String {
@@ -302,7 +298,7 @@ pub fn validate_and_normalize(
     let skeleton_hanzi = text::hanzi_count(&entries.skeleton);
     if skeleton_hanzi > skeleton_max {
         errors.push(format!(
-            "skeleton 骨架 {skeleton_hanzi} 漢字，超過本批上限 {skeleton_max}（批次原文 {batch_hanzi} 漢字，上限為批次漢字除以 160 夾在 250 到 450），請刪次要支線與修飾後重交，程式不會截斷內容"
+            "skeleton 骨架 {skeleton_hanzi} 漢字，超過本批上限 {skeleton_max}（批次原文 {batch_hanzi} 漢字，上限為批次漢字除以 128 夾在 300 到 550），請刪次要支線與修飾後重交，程式不會截斷內容"
         ));
     }
     check_foreign("skeleton 骨架", &entries.skeleton, batch_text, &mut errors);
@@ -826,23 +822,22 @@ mod tests {
     #[test]
     fn skeleton_over_limit_errors_without_truncation() {
         let mut entries = sample();
-        entries.skeleton = "字".repeat(251);
+        entries.skeleton = "字".repeat(301);
         let err = validate_and_normalize(&mut entries, 1, 1, 3, BATCH_TEXT, &[]).unwrap_err();
         let message = format!("{err:#}");
-        assert!(message.contains("超過本批上限 250"), "{message}");
+        assert!(message.contains("超過本批上限 300"), "{message}");
         assert!(message.contains("不會截斷"), "{message}");
         // 原文不被程式截斷。
-        assert_eq!(text::hanzi_count(&entries.skeleton), 251);
+        assert_eq!(text::hanzi_count(&entries.skeleton), 301);
     }
 
     #[test]
     fn skeleton_limit_scales_with_batch_size() {
-        // 短章網文批次約 4 萬漢字維持 250，長章書放大，450 封頂。
-        assert_eq!(skeleton_limit(39_627), 250);
-        assert_eq!(skeleton_limit(48_260), 301);
-        assert_eq!(skeleton_limit(61_851), 386);
-        assert_eq!(skeleton_limit(200_000), 450);
-        assert_eq!(skeleton_limit(1_000), 250);
+        assert_eq!(skeleton_limit(39_627), 309);
+        assert_eq!(skeleton_limit(48_260), 377);
+        assert_eq!(skeleton_limit(61_851), 483);
+        assert_eq!(skeleton_limit(200_000), 550);
+        assert_eq!(skeleton_limit(1_000), 300);
         assert_eq!(field_limit(39_627), 400);
         assert_eq!(field_limit(200_000), 450);
     }

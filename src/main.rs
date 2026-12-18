@@ -182,9 +182,12 @@ enum SummaryCommand {
         /// 每段原文漢字預算，章節邊界對齊
         #[arg(long = "hanzi-per-segment", default_value_t = 20000)]
         hanzi_per_segment: usize,
-        /// 每段目標漢字數
+        /// 每段原估漢字數，實際目標另受段內素材量限制
         #[arg(long = "words-per-segment", default_value_t = 500)]
         words_per_segment: usize,
+        /// 段內事件與引文漢字數乘上此倍率即為目標上限（0.9 到 1.2）
+        #[arg(long, default_value_t = 1.2)]
+        material_ratio: f64,
         /// 上限容差比例，軟下限固定為目標 65%，低於只警告
         #[arg(long, default_value_t = 0.1)]
         tolerance: f64,
@@ -367,9 +370,15 @@ fn run(cli: Cli) -> Result<i32> {
             SummaryCommand::Plan {
                 hanzi_per_segment,
                 words_per_segment,
+                material_ratio,
                 tolerance,
             } => {
-                summary::plan(hanzi_per_segment, words_per_segment, tolerance)?;
+                summary::plan(
+                    hanzi_per_segment,
+                    words_per_segment,
+                    material_ratio,
+                    tolerance,
+                )?;
             }
             SummaryCommand::Check { file, plan, fix } => {
                 if fix {
@@ -378,6 +387,10 @@ fn run(cli: Cli) -> Result<i32> {
                 return summary::check_summary(&file, &plan);
             }
             SummaryCommand::Material { plan, out } => {
+                // 舊書直接重做摘要時，也要套用新版寫手與審核規則。
+                for note in prompts::install()? {
+                    eprintln!("{note}");
+                }
                 return summary::material(&plan, &out);
             }
             SummaryCommand::Assemble {

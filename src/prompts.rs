@@ -1,4 +1,4 @@
-//! 提示模板內嵌進執行檔，preprocess 與 orchestrate 時自動寫入書目錄。
+//! 提示模板內嵌進執行檔，preprocess、orchestrate 與 summary material 時自動寫入書目錄。
 //! 缺檔直接寫入。安裝紀錄 prompts/.installed.json 存上次寫入內容的雜湊，
 //! 現有檔案與紀錄一致代表沒被使用者改過，內嵌版更新時可安全覆寫。
 //! 與紀錄不一致才視為使用者改過，不覆寫，內嵌版另存 upstream 供比對。

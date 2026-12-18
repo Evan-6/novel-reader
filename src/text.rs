@@ -65,7 +65,9 @@ fn restore_generic_phrases(s: &str) -> String {
                     || (prev == Some('色')
                         && prev2
                             .is_some_and(|p| HAIR_COLORS.contains(p) || "雙異雜多".contains(p)));
-                if hair && !next.is_some_and(|n| FA_VERB_NEXT.contains(n)) {
+                // 「青」多半表示發青，但「青年」是髮色修飾的名詞。
+                let youth = next == Some('青') && chars.get(i + 2) == Some(&'年');
+                if hair && (youth || !next.is_some_and(|n| FA_VERB_NEXT.contains(n))) {
                     chars[i] = '髮';
                 }
             }
@@ -458,6 +460,10 @@ mod tests {
 
     #[test]
     fn generic_phrase_fixes_cover_rare_colors_and_homophones() {
+        assert_eq!(
+            clean("紫發青年，橘发青年，臉色發青，嘴唇發紫"),
+            "紫髮青年，橘髮青年，臉色發青，嘴唇發紫"
+        );
         // 冷門色加發是髮色，簡體輸入與已誤寫的繁體都還原為髮。
         assert_eq!(
             clean("紫发少女，橘发少年，粉发，棕发，青发，橙发，褐发，栗发"),

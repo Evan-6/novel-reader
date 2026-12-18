@@ -674,6 +674,10 @@ pub struct SummarySegment {
     #[serde(default)]
     pub source_hanzi: u64,
     #[serde(default)]
+    pub material_hanzi: u64,
+    #[serde(default)]
+    pub raw_target_words: i64,
+    #[serde(default)]
     pub target_words: i64,
     #[serde(default)]
     pub min_words: i64,
@@ -693,6 +697,8 @@ pub struct SummaryPlan {
     pub hanzi_per_segment: u64,
     #[serde(default)]
     pub words_per_segment: u64,
+    #[serde(default)]
+    pub material_ratio: f64,
     #[serde(default)]
     pub tolerance: f64,
     pub segments: Vec<SummarySegment>,

@@ -9,6 +9,7 @@ pub(super) struct MaterialSentence {
     pub start: u64,
     pub end: u64,
     pub text: String,
+    pub hanzi: u64,
 }
 
 impl MaterialSentence {
@@ -17,7 +18,7 @@ impl MaterialSentence {
     }
 }
 
-fn tagged(s: &str, fact: bool) -> Option<MaterialSentence> {
+fn tagged(s: &str, section: &str) -> Option<MaterialSentence> {
     let mut tags = TAG.captures_iter(s);
     let cap = tags.next()?;
     if tags.next().is_some() {
@@ -37,22 +38,32 @@ fn tagged(s: &str, fact: bool) -> Option<MaterialSentence> {
     if after.starts_with(['-', '–', '—', ',', '，', '、']) {
         return None;
     }
-    let text = if fact {
-        let body = if before.is_empty() {
-            after.trim_start_matches(['：', ':']).trim()
-        } else if before.ends_with(['（', '(']) && matches!(after, "）" | ")") {
-            before.trim_end_matches(['（', '(']).trim()
-        } else {
-            return None;
-        };
-        if body.is_empty() {
-            return None;
+    // 供查核的註記與計字內容分開。引證的說話者、語境及用途都在章號之後。
+    let (text, body) = match section {
+        "表層劇情骨架" => {
+            let body = if before.is_empty() {
+                after.trim_start_matches(['：', ':']).trim()
+            } else if before.ends_with(['（', '(']) && matches!(after, "）" | ")") {
+                before.trim_end_matches(['（', '(']).trim()
+            } else {
+                return None;
+            };
+            if body.is_empty() {
+                return None;
+            }
+            (format!("{body}。"), body)
         }
-        format!("{body}。")
-    } else {
-        s.to_string()
+        "關鍵原文引證" => (s.to_string(), before),
+        "孤立片段" => (format!("〔孤立片段〕{after}"), after),
+        "本批退場與去向" => (s.to_string(), s),
+        _ => return None,
     };
-    Some(MaterialSentence { start, end, text })
+    Some(MaterialSentence {
+        start,
+        end,
+        text,
+        hanzi: text::hanzi_count(body) as u64,
+    })
 }
 
 pub(super) fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
@@ -73,7 +84,7 @@ pub(super) fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
                     out.extend(
                         block
                             .split('。')
-                            .filter_map(|sentence| tagged(sentence.trim(), true)),
+                            .filter_map(|sentence| tagged(sentence.trim(), section)),
                     );
                 }
             }
@@ -81,7 +92,7 @@ pub(super) fn material_sentences(slice: &str) -> Vec<MaterialSentence> {
             section = "";
         } else if let Some(item) = line.strip_prefix("- ")
             && matches!(section, "關鍵原文引證" | "本批退場與去向" | "孤立片段")
-            && let Some(sentence) = tagged(item, false)
+            && let Some(sentence) = tagged(item, section)
         {
             out.push(sentence);
         }
@@ -127,6 +138,18 @@ impl Evidence {
                 evidence.items(segment).next().is_some(),
                 format!("段 {} 缺少完整界內章標的素材，請核對 L1", segment.segment),
             )?;
+        }
+        // 先報完整缺段，再檢查修補 L1 後舊預算是否仍可用。舊版計畫無此欄。
+        for segment in &plan.segments {
+            if segment.material_hanzi > 0 {
+                schema::check(
+                    segment.material_hanzi == evidence.material_hanzi(segment),
+                    format!(
+                        "段 {} 素材字數已變，請重跑 summary plan 和 summary material",
+                        segment.segment
+                    ),
+                )?;
+            }
         }
         Ok(evidence)
     }
@@ -182,6 +205,28 @@ impl Evidence {
             .map(|s| format!("[Ch. {}-{}] {}", s.start, s.end, s.text))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// 和素材包共用界內事實，標頭、缺口警告和實體查核資料都不計入。
+    pub fn material_hanzi(&self, segment: &SummarySegment) -> u64 {
+        self.items(segment).map(|item| item.hanzi).sum()
+    }
+
+    pub fn covers(&self, segment: &SummarySegment, chapter: u64) -> bool {
+        self.items(segment)
+            .any(|item| (item.start..=item.end).contains(&chapter))
+    }
+
+    pub fn dated_name(&self, name: &str) -> String {
+        match self.first.get(name) {
+            Some(at) => format!("{name}〔首見 Ch. {at}〕"),
+            None => name.to_string(),
+        }
+    }
+
+    pub fn mentioned_by(&self, segment: &SummarySegment, name: &str, chapter: u64) -> bool {
+        self.items(segment)
+            .any(|s| s.end <= chapter && s.text.contains(name))
     }
 
     pub fn future(&self, end: u64) -> impl Iterator<Item = (&String, u64)> {

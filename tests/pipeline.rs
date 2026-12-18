@@ -166,6 +166,21 @@ fn pipeline_end_to_end() {
     )
     .unwrap();
     assert_eq!(plan["hanzi_per_segment"], 120);
+    assert_eq!(plan["material_ratio"], 1.2);
+    // 第一段有起風、回家及三則引文，跨段 FACT、引證欄名和實體備註不算。
+    let first = &plan["segments"][0];
+    assert_eq!(first["material_hanzi"], 13);
+    assert_eq!(first["raw_target_words"], 500);
+    assert_eq!(first["target_words"], 15);
+    assert_eq!(first["min_words"], 10);
+    assert_eq!(first["max_words"], 16);
+    let total: u64 = plan["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["target_words"].as_u64().unwrap())
+        .sum();
+    assert_eq!(plan["total_target_words"], total);
     let mut summary = String::new();
     for segment in plan["segments"].as_array().unwrap() {
         let (start, end, words) = (
@@ -190,7 +205,7 @@ fn pipeline_end_to_end() {
     // 字數超標 exit code 非零
     write(
         &book.join("accepted/summary.md"),
-        &summary.replace(&"字".repeat(400), &"字".repeat(900)),
+        &summary.replacen('字', &"字".repeat(900), 1),
     );
     let out = run(book, &["summary", "check"]);
     assert!(!out.status.success());
@@ -283,6 +298,8 @@ fn summary_assemble_normalizes_segments() {
         std::fs::read_to_string(book.join("staging/summary_material/segment_002.md")).unwrap();
     assert!(first.contains("[Ch. 1-1] 起風") && !first.contains("[Ch. 17-17]"));
     assert!(last.contains("[Ch. 17-17] 燈亮") && !last.contains("[Ch. 1-1]"));
+    assert!(first.contains("方明〔首見 Ch. 1〕") && first.contains("character"));
+    assert!(first.contains("缺載細節直接省略") && !first.contains("未明者寫未明"));
     // 素材包標頭給軟下限到上限參考區間，事件覆蓋優先不湊字不早停。
     assert!(
         first.contains("參考區間") && first.contains("事件覆蓋優先"),
@@ -321,7 +338,8 @@ fn summary_assemble_normalizes_segments() {
     let out = run_ok(book, &["summary", "assemble"]);
     assert!(out.contains("全部合格"), "{out}");
     let summary = std::fs::read_to_string(book.join("accepted/summary.md")).unwrap();
-    assert!(summary.starts_with("## Ch. 1-10\n風"), "{summary}");
+    assert!(summary.starts_with("## 第 1–10 章\n風"), "{summary}");
+    assert!(!summary.contains("Ch."), "{summary}");
     assert!(!summary.contains("999"), "{summary}");
     let target = book.join("accepted/summary.md");
     write(&target, &summary.replacen("風", "风", 1));
@@ -336,13 +354,17 @@ fn summary_assemble_normalizes_segments() {
     );
     assert!(!run(book, &["summary", "assemble"]).status.success());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), summary);
-    let wrong = summary.replacen("Ch. 1-10", "Ch. 8-10", 1);
+    let wrong = summary.replacen("第 1–10 章", "第 8–10 章", 1);
     write(&target, &wrong);
     assert!(!run(book, &["summary", "check", "--fix"]).status.success());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), wrong);
     write(&target, &summary);
     let slice_path = book.join("accepted/L1_slices/L1_batch_001.md");
     let slice = std::fs::read_to_string(&slice_path).unwrap();
+    write(&slice_path, &slice.replace("起風", "忽然起風"));
+    let stale = run(book, &["summary", "material"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("重跑 summary plan"));
     write(
         &slice_path,
         "- **表層劇情骨架**：[FACT] 前段有證據（Ch. 1）。",
@@ -350,9 +372,108 @@ fn summary_assemble_normalizes_segments() {
     let missing = run(book, &["summary", "material"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("段 2 缺少"));
+    let old_plan = std::fs::read(book.join("staging/summary_plan.json")).unwrap();
+    assert!(
+        !run(book, &["summary", "plan", "--hanzi-per-segment", "120"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        std::fs::read(book.join("staging/summary_plan.json")).unwrap(),
+        old_plan
+    );
     write(&slice_path, &slice);
+    run_ok(
+        book,
+        &[
+            "summary",
+            "plan",
+            "--hanzi-per-segment",
+            "120",
+            "--material-ratio",
+            "0.9",
+        ],
+    );
+    let capped: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(book.join("staging/summary_plan.json")).unwrap())
+            .unwrap();
+    assert_eq!(capped["segments"][0]["target_words"], 11);
+    for invalid in ["0.89", "1.21", "NaN"] {
+        assert!(
+            !run(book, &["summary", "plan", "--material-ratio", invalid])
+                .status
+                .success()
+        );
+    }
     write(&book.join("index/entities.jsonl"), "{broken}");
     assert!(!run(book, &["summary", "check"]).status.success());
+}
+
+#[test]
+fn summary_keeps_review_diagnostics_and_citations_out_of_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    // 舊計畫仍可讀。兩段含跨章範圍與單章，驗證稿保留章號，交付版剝除。
+    write(
+        &book.join("staging/summary_plan.json"),
+        r#"{"segments":[
+        {"segment":1,"start":20,"end":22,"story_chapters":3,"batches":[1],"target_words":10,"max_words":80},
+        {"segment":2,"start":23,"end":23,"story_chapters":1,"batches":[1],"target_words":10,"max_words":80}
+    ]}"#,
+    );
+    write(
+        &book.join("accepted/L1_slices/L1_batch_001.md"),
+        "- **表層劇情骨架**：[FACT] 旅人入城（Ch. 20）。旅人自稱白鷺（Ch. 22）。兩人仍在追查委託人（Ch. 23）。",
+    );
+    write(
+        &book.join("index/entities.jsonl"),
+        r#"{"record_type":"entity","id":"E001","category":"character","name":"旅人","aliases":["白鷺"],"status":"active","chapter":22,"note":"化名"}"#,
+    );
+    let review = book.join("staging/summary_review.md");
+    let credential = "- 審核者：獨立審核子代理（非寫手）\n- 定案狀態：定案\n## 獨立審核意見\n- 逐段核對證據，正文省略有爭議的動機。\n## L1 衝突\n- 段 1 Ch. 20｜骨架寫主動入城｜實體備註寫被迫入城｜只保留入城，動機待查。\n";
+    write(&review, credential);
+    let first = book.join("staging/summary_segments/segment_001.md");
+    let second = book.join("staging/summary_segments/segment_002.md");
+    let clean = "旅人入城（Ch. 20）。他自稱白鷺（Ch. 22）。";
+    write(&first, clean);
+    write(&second, "兩人繼續追查，幕後委託人的身分仍未明（Ch. 23）。");
+    let output = run_ok(book, &["summary", "assemble"]);
+    assert!(!output.contains("跨章洩漏警告"), "{output}");
+    let file = book.join("accepted/summary.md");
+    let cites = book.join("accepted/summary.citations.json");
+    let delivered = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        delivered.contains("## 第 23 章\n兩人繼續追查"),
+        "{delivered}"
+    );
+    assert!(!delivered.contains("Ch.") && !delivered.contains("素材"));
+    let sidecar = std::fs::read_to_string(&cites).unwrap();
+    let map: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+    assert_eq!(
+        map["segments"][0]["sentences"][1]["citations"][0]["start"],
+        22
+    );
+    run_ok(book, &["summary", "check", "--fix"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), delivered);
+    write(&first, "白鷺入城，素材未交代動機（Ch. 20）。");
+    let denied = run(book, &["summary", "assemble"]);
+    let messages = String::from_utf8_lossy(&denied.stdout);
+    assert!(!denied.status.success());
+    assert!(
+        messages.contains("管線後設詞不合格") && messages.contains("跨章洩漏警告"),
+        "{messages}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), delivered);
+    assert_eq!(std::fs::read_to_string(&cites).unwrap(), sidecar);
+    assert_eq!(std::fs::read_to_string(&review).unwrap(), credential);
+    let bad = delivered.replace("旅人入城", "旅人在 Ch. 20 入城");
+    write(&file, &bad);
+    for args in [vec!["summary", "check"], vec!["summary", "check", "--fix"]] {
+        let out = run(book, &args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("管線後設詞不合格"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+    }
 }
 
 fn stage_entries(book: &Path, skeleton: &str) {
@@ -482,7 +603,7 @@ fn entries_reject_foreign_tokens_and_overlong_skeleton() {
     assert!(combined.contains("plague"), "{combined}");
     assert!(combined.contains("Paths"), "{combined}");
     // 骨架超限報錯，內容不被截斷組裝。
-    stage_entries(book, &"字".repeat(251));
+    stage_entries(book, &"字".repeat(301));
     let out = run(book, &["verify", "1", "--selfcheck"]);
     assert!(!out.status.success());
     let combined = format!(
@@ -490,7 +611,7 @@ fn entries_reject_foreign_tokens_and_overlong_skeleton() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(combined.contains("超過本批上限 250"), "{combined}");
+    assert!(combined.contains("超過本批上限 300"), "{combined}");
     assert!(!book.join("staging/L1_batch_001.md").exists());
 }
 
