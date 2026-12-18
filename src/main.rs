@@ -210,7 +210,7 @@ enum SummaryCommand {
         #[arg(long, default_value = "staging/summary_material")]
         out: String,
     },
-    /// 組裝分段檔為 accepted/summary.md，標題與字形由程式保證
+    /// 組裝分段檔為 accepted/summary.md，須先有 staging/summary_review.md 定案憑證
     Assemble {
         /// 計畫檔路徑
         #[arg(long, default_value = summary::PLAN)]

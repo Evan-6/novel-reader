@@ -1392,6 +1392,45 @@ pub fn publish_batch(
     schema::publish(&mut changes, &progress)
 }
 
+/// 切片骨架事件數。骨架每句只寫一個事件並標章號，以句末
+/// 終止標點切句，計漢字至少兩字的句子，證據標籤不算事件。
+fn skeleton_event_count(report: &str) -> usize {
+    let prefix = format!("- **{}**：", FIELDS[0]);
+    let Some(skeleton) = report.lines().find_map(|line| line.strip_prefix(&prefix)) else {
+        return 0;
+    };
+    skeleton
+        .split(['。', '！', '？', '!', '?'])
+        .filter(|sentence| text::hanzi_count(sentence) >= 2)
+        .count()
+}
+
+/// L1 密度低標警告。骨架事件低於 1.0/萬字、實體紀錄低於
+/// 1.2/萬字跳 WARNING，提示核對是否漏記。正常批次量測下限
+/// 約事件 1.24/萬字、實體 1.43/萬字，低標留緩衝不誤殺
+/// 慢節奏批次。此警告不進 --ack 確認集合，不擋發布，
+/// 驗證者確認無漏記即可發布，漏記則補條目後重跑。
+fn density_warnings(report: &str, entity_records: usize, batch_hanzi: usize) -> Vec<String> {
+    if batch_hanzi == 0 {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let events = skeleton_event_count(report);
+    let event_density = events as f64 * 10000.0 / batch_hanzi as f64;
+    if event_density < 1.0 {
+        warnings.push(format!(
+            "WARNING density:skeleton 本批骨架事件 {events} 條，原文 {batch_hanzi} 漢字，密度 {event_density:.2}/萬字低於低標 1.00/萬字，請核對是否漏記事件。僅警告不擋發布、不需 --ack"
+        ));
+    }
+    let entity_density = entity_records as f64 * 10000.0 / batch_hanzi as f64;
+    if entity_density < 1.2 {
+        warnings.push(format!(
+            "WARNING density:entities 本批實體紀錄 {entity_records} 筆，原文 {batch_hanzi} 漢字，密度 {entity_density:.2}/萬字低於低標 1.20/萬字，請核對是否漏建實體卡或漏記狀態變更。僅警告不擋發布、不需 --ack"
+        ));
+    }
+    warnings
+}
+
 /// 驗證入口。selfcheck 等同先跑 fix 再驗證，對照 Python 版命令列行為。
 pub fn verify(
     batch: usize,
@@ -1580,6 +1619,18 @@ fn verify_inner(
             .any(|tag| report.contains(tag)),
         "缺證據標籤",
     )?;
+    // L1 密度低標只警告，不進 warnings 的 --ack 確認集合，
+    // 不擋發布。delta 此時已含 exits 自動同步的實體紀錄。
+    for warning in density_warnings(
+        &report,
+        delta
+            .iter()
+            .filter(|x| str_field(x, "record_type") == "entity")
+            .count(),
+        text::hanzi_count(&text_batch),
+    ) {
+        println!("{warning}");
+    }
     // 死亡與永久退場已由程式同步 delta，不再產出漏更新警告。
     // 去向決定離開舞台仍需閱讀者判斷去向，缺狀態更新時保留警告。
     let mut warnings = same_name_warnings(&hist, &delta);
@@ -1843,6 +1894,25 @@ mod tests {
         format!(
             "### [Batch 001 | Ch. 1 - 16 | 測試]\n- **表層劇情骨架**：[FACT] 事件\n- **關鍵原文引證**：\n  - 「風起了……」（Ch. 1｜說話者：旁白｜語境：正常｜用途：映照）\n{second}\n- **疑點與反證**：無\n"
         )
+    }
+
+    #[test]
+    fn density_low_marks_warn_without_blocking() {
+        let report = |events: usize| {
+            let skeleton = "旅人入城遇見守衛（Ch. 1）。".repeat(events);
+            format!("### [Batch 001 | Ch. 1 - 16 | 測試]\n- **表層劇情骨架**：[FACT] {skeleton}\n")
+        };
+        assert_eq!(skeleton_event_count(&report(7)), 7);
+        // 10 萬字 7 事件、7 實體，兩項都低於低標，各跳一則警告。
+        let warnings = density_warnings(&report(7), 7, 100_000);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.contains("不需 --ack")));
+        // 恰達低標不警告，正常密度不警告。
+        assert!(density_warnings(&report(10), 12, 100_000).is_empty());
+        assert!(density_warnings(&report(13), 15, 100_000).is_empty());
+        // 只低一項只跳一則。
+        assert_eq!(density_warnings(&report(13), 7, 100_000).len(), 1);
+        assert!(density_warnings(&report(0), 0, 0).is_empty());
     }
 
     #[test]

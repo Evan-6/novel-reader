@@ -283,6 +283,11 @@ fn summary_assemble_normalizes_segments() {
         std::fs::read_to_string(book.join("staging/summary_material/segment_002.md")).unwrap();
     assert!(first.contains("[Ch. 1-1] 起風") && !first.contains("[Ch. 17-17]"));
     assert!(last.contains("[Ch. 17-17] 燈亮") && !last.contains("[Ch. 1-1]"));
+    // 素材包標頭給軟下限到上限參考區間，事件覆蓋優先不湊字不早停。
+    assert!(
+        first.contains("參考區間") && first.contains("事件覆蓋優先"),
+        "{first}"
+    );
     // 分段檔混入簡體與自帶錯誤標題，組裝時由程式重建。
     let plan: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
@@ -298,6 +303,21 @@ fn summary_assemble_normalizes_segments() {
             &format!("## Ch. 999-999\n风{}。", "字".repeat(words - 1)),
         );
     }
+    // 缺獨立審核憑證 assemble 報錯且不產交付版，錯誤訊息含舊目錄補憑證方式。
+    let denied = run(book, &["summary", "assemble"]);
+    assert!(!denied.status.success());
+    let denied_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&denied.stdout),
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    assert!(denied_text.contains("summary_review.md"), "{denied_text}");
+    assert!(denied_text.contains("舊目錄補憑證"), "{denied_text}");
+    assert!(!book.join("accepted/summary.md").exists());
+    write(
+        &book.join("staging/summary_review.md"),
+        "# 摘要獨立審核憑證\n- 審核者：獨立審核子代理（非寫手）\n- 定案狀態：定案\n## 獨立審核意見\n- 逐段核對素材包，無修訂點。\n## 定案說明\n- 辯論共識，交 assemble 與 check。\n",
+    );
     let out = run_ok(book, &["summary", "assemble"]);
     assert!(out.contains("全部合格"), "{out}");
     let summary = std::fs::read_to_string(book.join("accepted/summary.md")).unwrap();

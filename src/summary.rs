@@ -1,7 +1,7 @@
 //! 分段劇情摘要的 plan 與 check。
 //! plan 只涵蓋已驗收批次覆蓋的正文章節，check 逐段核對章號範圍與漢字數。
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use regex::Regex;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -17,6 +17,8 @@ use evidence::material_sentences;
 
 pub const PLAN: &str = "staging/summary_plan.json";
 pub const SUMMARY: &str = "accepted/summary.md";
+/// 獨立審核憑證，assemble 與 check --fix 產交付版前必須存在。
+pub const REVIEW_CREDENTIAL: &str = "staging/summary_review.md";
 
 /// 句末章號引註，驗證態專用標記。格式如（Ch. 12）。或（Ch. 12-13）。
 fn citation() -> &'static Regex {
@@ -263,20 +265,32 @@ fn clauses(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn bigram_dice(a: &str, b: &str) -> f64 {
-    let (a, b) = (strip_citations(a), strip_citations(b));
-    let grams = |s: &str| -> HashSet<(char, char)> {
-        let chars: Vec<char> = s
-            .chars()
-            .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
-            .collect();
-        chars.windows(2).map(|w| (w[0], w[1])).collect()
-    };
-    let (ga, gb) = (grams(&a), grams(&b));
+fn bigram_set(s: &str) -> HashSet<(char, char)> {
+    let stripped = strip_citations(s);
+    let chars: Vec<char> = stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric() || text::hanzi_count(&c.to_string()) > 0)
+        .collect();
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// 兩句的 bigram 統計，Dice、共享 bigram 數與較短句涵蓋率。
+/// 引註先剝除，Ch 與章號數字不進計算。
+fn bigram_stats(a: &str, b: &str) -> (f64, usize, f64) {
+    let (ga, gb) = (bigram_set(a), bigram_set(b));
     if ga.is_empty() || gb.is_empty() {
-        return 0.0;
+        return (0.0, 0, 0.0);
     }
-    2.0 * ga.intersection(&gb).count() as f64 / (ga.len() + gb.len()) as f64
+    let shared = ga.intersection(&gb).count();
+    (
+        2.0 * shared as f64 / (ga.len() + gb.len()) as f64,
+        shared,
+        shared as f64 / ga.len().min(gb.len()) as f64,
+    )
+}
+
+fn bigram_dice(a: &str, b: &str) -> f64 {
+    bigram_stats(a, b).0
 }
 
 /// 一組重複子句，相似度與兩處位置說明。
@@ -382,6 +396,83 @@ fn adjacent_warnings(segments: &[ParsedSegment]) -> Vec<Duplicate> {
         }
     }
     found
+}
+
+/// 同段非相鄰句重複一組。段內複述常隔一兩句換說法重講，
+/// 相鄰句門檻與長子句高相似度門檻都抓不到這一層。
+struct NonAdjacentDuplicate {
+    segment: usize,
+    where_: String,
+    score: f64,
+    coverage: f64,
+    first: String,
+    second: String,
+    strong: bool,
+}
+
+/// 同段非相鄰句去重。句距至少兩句（索引差至少 2，相鄰句
+/// 另由 adjacent_warnings 處理），引註先剝除。警告門檻為
+/// Dice 0.18 以上、共享 bigram 至少五個、較短句涵蓋率
+/// 0.25 以上，三者同時成立。同一後句只報 Dice 最高的一組，
+/// 避免一處複述與多句前文配對洗版。單組 Dice 0.28 以上
+/// 且涵蓋率 0.35 以上為強重複，判不合格。同段累積三組
+/// 以上警告同樣判不合格，見 nonadjacent_error_segments。
+/// 門檻經封版與壞版摘要校準，封版只有警告無不合格。
+fn nonadjacent_duplicates(segments: &[ParsedSegment]) -> Vec<NonAdjacentDuplicate> {
+    let mut found = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let units = sentences(&segment.body).0;
+        for (j, second) in units.iter().enumerate() {
+            if text::hanzi_count(&strip_citations(second)) < 8 {
+                continue;
+            }
+            let mut best: Option<NonAdjacentDuplicate> = None;
+            for first in units.iter().take(j.saturating_sub(1)) {
+                if text::hanzi_count(&strip_citations(first)) < 8 {
+                    continue;
+                }
+                let (score, shared, coverage) = bigram_stats(first, second);
+                if score >= 0.18 && shared >= 5 && coverage >= 0.25 {
+                    let duplicate = NonAdjacentDuplicate {
+                        segment: index + 1,
+                        where_: format!(
+                            "段 {} Ch. {}-{} 非相鄰句",
+                            index + 1,
+                            segment.start,
+                            segment.end
+                        ),
+                        score,
+                        coverage,
+                        first: first.to_string(),
+                        second: second.to_string(),
+                        strong: score >= 0.28 && coverage >= 0.35,
+                    };
+                    match &best {
+                        Some(old) if old.score >= score => {}
+                        _ => best = Some(duplicate),
+                    }
+                }
+            }
+            if let Some(duplicate) = best {
+                found.push(duplicate);
+            }
+        }
+    }
+    found
+}
+
+/// 同段累積三組以上非相鄰句警告的段落，逐段回傳段號與組數。
+/// 單組弱重疊可為正常回扣，同段反覆出現代表段內複述成串，
+/// 整段判不合格須重排刪複述。
+fn nonadjacent_error_segments(found: &[NonAdjacentDuplicate]) -> Vec<(usize, usize)> {
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for duplicate in found {
+        *counts.entry(duplicate.segment).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 3)
+        .collect()
 }
 
 /// 同句分句頭尾回音警告。長子句去重以 12 字為門檻，抓不到
@@ -1201,14 +1292,18 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
                 uncovered.join("、")
             )
         };
-        // 標頭上限導向，目標降為參考，避免寫手為貼近目標補解釋回音句。
+        // 標頭給軟下限到上限的參考區間作密度錨點，事件覆蓋
+        // 優先於字數，未寫完不得早停，寫完不得湊字。目標降為
+        // 參考，避免寫手為貼近目標補解釋回音句。
         let mut pack = format!(
-            "# 段 {} Ch. {}-{} 素材包\n\n上限 {} 字，不超過上限，素材事件寫完停筆，不為貼近目標補評論句。軟下限 {} 字（低於只警告，禁止回填湊字），目標 {} 字僅供參考。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
+            "# 段 {} Ch. {}-{} 素材包\n\n參考區間 {}-{} 字（軟下限 {} 字到上限 {} 字），目標 {} 字僅供參考。事件覆蓋優先，素材事件未寫完不得因已達軟下限或目標早停，事件寫完即停筆，不為貼近區間或目標補評論句、解釋句或複述。低於軟下限只警告，禁止回填湊字，超過上限不合格。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
             segment.segment,
             segment.start,
             segment.end,
+            segment.min_words,
             segment.max_words,
             segment.min_words,
+            segment.max_words,
             segment.target_words,
             text,
             coverage
@@ -1507,6 +1602,30 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
             dup.where_, dup.score, dup.first, dup.second
         );
     }
+    // 同段非相鄰句複述分級，單組強重複或同段累積三組以上
+    // 警告判不合格，其餘逐組警告確認是否為正常回扣。
+    let nonadjacent = nonadjacent_duplicates(&parsed);
+    let nonadjacent_errors = nonadjacent_error_segments(&nonadjacent);
+    let strong_nonadjacent = nonadjacent.iter().filter(|dup| dup.strong).count();
+    for dup in &nonadjacent {
+        println!(
+            "同段非相鄰句重複{} {} 相似度 {:.2} 涵蓋率 {:.2}「{}」與「{}」",
+            if dup.strong { "不合格" } else { "警告" },
+            dup.where_,
+            dup.score,
+            dup.coverage,
+            dup.first,
+            dup.second
+        );
+    }
+    for (segment, count) in &nonadjacent_errors {
+        println!(
+            "同段非相鄰句重複不合格 段 {segment} 累積 {count} 組警告，門檻 3 組，整段重排刪複述後重跑 check"
+        );
+    }
+    if strong_nonadjacent > 0 || !nonadjacent_errors.is_empty() {
+        ok = false;
+    }
     // 語句完整性是辯論修訂後的確定性 gate，斷句直接不合格。
     for (index, segment) in parsed.iter().enumerate() {
         for incomplete in incomplete_sentences(&segment.body) {
@@ -1580,11 +1699,18 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
             listed.join("、")
         );
     }
-    if dup_warnings > 0 || dup_errors > 0 || !adjacent.is_empty() || !intra_echo.is_empty() {
+    if dup_warnings > 0
+        || dup_errors > 0
+        || !adjacent.is_empty()
+        || !intra_echo.is_empty()
+        || !nonadjacent.is_empty()
+    {
         println!(
-            "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組，同句分句回音警告 {} 組",
+            "重複檢查，警告 {dup_warnings} 組，不合格 {dup_errors} 組，相鄰句墊話警告 {} 組，同句分句回音警告 {} 組，同段非相鄰句重複 {} 組（強重複不合格 {strong_nonadjacent} 組，同段累積不合格 {} 段）",
             adjacent.len(),
-            intra_echo.len()
+            intra_echo.len(),
+            nonadjacent.len(),
+            nonadjacent_errors.len()
         );
     }
     if syntax_warnings > 0 || !leakage.is_empty() {
@@ -1604,6 +1730,76 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
     Ok(if ok { 0 } else { 1 })
 }
 
+/// 審核憑證格式檢查。憑證是獨立審核實際發生過的落檔證據，
+/// 不是寫手自填的放行單，須同時有審核者獨立聲明、獨立
+/// 審核意見段落與定案狀態標記。回傳缺漏清單，空清單合格。
+fn review_credential_issues(content: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    let reviewer_declared = content.lines().any(|line| {
+        let line = line.trim().trim_start_matches(['-', '*']).trim();
+        line.starts_with("審核者") && line.contains("獨立") && line.contains("非寫手")
+    });
+    if !reviewer_declared {
+        issues.push("缺審核者獨立聲明，須有「- 審核者：獨立審核子代理（非寫手）」一行".to_string());
+    }
+    // 獨立審核意見段落須有實質內容，空標題不算審核發生過。
+    let opinion_hanzi = content
+        .split_once("## 獨立審核意見")
+        .map(|(_, rest)| {
+            let section = rest.split("\n## ").next().unwrap_or(rest);
+            text::hanzi_count(section)
+        })
+        .unwrap_or_default();
+    if opinion_hanzi < 8 {
+        issues.push(
+            "缺獨立審核意見，須有「## 獨立審核意見」段落並寫修訂點與處置，或明寫無修訂點"
+                .to_string(),
+        );
+    }
+    let settled = content.lines().any(|line| {
+        let line = line.trim().trim_start_matches(['-', '*']).trim();
+        line.strip_prefix("定案狀態")
+            .and_then(|rest| rest.trim_start().strip_prefix([':', '：']))
+            .is_some_and(|rest| rest.trim() == "定案")
+    });
+    if !settled {
+        issues.push(
+            "缺定案狀態標記，須有「- 定案狀態：定案」一行，辯論未定案不得組裝交付版".to_string(),
+        );
+    }
+    issues
+}
+
+/// 產交付版前的審核憑證 gate。assemble 與 check --fix 共用
+/// publish_summary，兩條寫入路徑都擋，缺憑證不產交付版，
+/// 既有 accepted/summary.md 不動。純 check 驗證不擋。
+fn require_review_credential() -> Result<()> {
+    let issues = if Path::new(REVIEW_CREDENTIAL).exists() {
+        review_credential_issues(&schema::read(REVIEW_CREDENTIAL)?)
+    } else {
+        vec![format!("缺審核憑證檔 {REVIEW_CREDENTIAL}")]
+    };
+    if issues.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "摘要審核憑證不合格，未產交付版。{}\n\
+         憑證格式，寫入 {REVIEW_CREDENTIAL}：\n\
+         # 摘要獨立審核憑證\n\
+         - 審核者：獨立審核子代理（非寫手）\n\
+         - 定案狀態：定案\n\
+         ## 獨立審核意見\n\
+         - 修訂點與處置逐點記錄，或明寫無修訂點\n\
+         ## 定案說明\n\
+         - 辯論共識或調度者裁決，check 結果\n\
+         舊目錄補憑證方式，已有交付版或分段檔的書目錄不需重跑 L1 與摘要，\
+         由一名非寫手的獨立審核子代理依現行 staging/summary_segments/ 分段檔\
+         與 staging/summary_material/ 素材包複核，意見與定案寫入 {REVIEW_CREDENTIAL} \
+         後重跑 summary assemble。無獨立審核紀錄可憑時須重新派審核，不得由寫手自填憑證放行。",
+        issues.join("；")
+    )
+}
+
 /// 摘要組裝統一走程式：讀 staging/summary_segments/segment_*.md 分段檔，
 /// 依 plan 段序組裝、正規化標題與字形、段間空一行，寫入 accepted/summary.md。
 /// 子代理只寫分段內容，不手拼整份摘要。分段檔可含或不含標題行。
@@ -1619,6 +1815,7 @@ pub fn assemble(plan_path: &str, segments_dir: &str, out: &str) -> Result<i32> {
 
 /// 組裝和修復走相同的分段正規化、證據檢查與寫入流程。
 fn publish_summary(data: &SummaryPlan, bodies: Vec<String>, path: &str) -> Result<i32> {
+    require_review_credential()?;
     let evidence = Evidence::load(data)?;
     let mut parts = Vec::new();
     for (segment, body) in data.segments.iter().zip(bodies) {
@@ -1840,6 +2037,66 @@ mod tests {
             "## Ch. 1-1\n昴在王都醒來，遇見銀髮少女，陪她追查徽章下落。兩人循線前往貧民窟，入夜後抵達贓物庫門前。\n",
         );
         assert!(adjacent_warnings(&normal).is_empty());
+    }
+
+    #[test]
+    fn nonadjacent_repetition_warned_strong_and_accumulated_fail() {
+        // 隔一句換說法複述結論，弱重疊只警告不判強重複。
+        let weak = parse_segments(
+            "## Ch. 1-1\n隊長勸旅人接受同行者幫忙，認為對方沒有惡意，旅人仍猶豫不決。城門外商隊排隊等候盤查，雨勢漸大。旅人原本不願牽連陌生人，是隊長說對方沒有惡意，他才接受協助（Ch. 1）。\n",
+        );
+        let found = nonadjacent_duplicates(&weak);
+        assert_eq!(
+            found.len(),
+            1,
+            "{:?}",
+            found.iter().map(|d| d.score).collect::<Vec<_>>()
+        );
+        assert!(!found[0].strong);
+        assert!(nonadjacent_error_segments(&found).is_empty());
+        // 隔一句近乎原句重講，Dice 與涵蓋率都高，判強重複。
+        let strong = parse_segments(
+            "## Ch. 1-1\n守衛封鎖城門，商隊被擋在城外等候盤查，城主下令開倉放糧。夜裡雨勢漸大，街道積水漫過石階。守衛封鎖城門，商隊被擋在城外等候盤查，民心暫時安定。\n",
+        );
+        let found = nonadjacent_duplicates(&strong);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].strong);
+        // 正常推進的非相鄰句不警告，相鄰複述不進本檢查。
+        let normal = parse_segments(
+            "## Ch. 1-1\n旅人在城外醒來，遇見銀髮少女，陪她追查徽章下落。兩人循線前往貧民窟，入夜後抵達倉庫門前。倉庫裡堆滿木箱，守夜人提燈巡視，遠處傳來鐘聲。\n",
+        );
+        assert!(nonadjacent_duplicates(&normal).is_empty());
+        // 同段累積三組警告判不合格段，兩組不判。
+        let item = |segment: usize| NonAdjacentDuplicate {
+            segment,
+            where_: String::new(),
+            score: 0.2,
+            coverage: 0.3,
+            first: String::new(),
+            second: String::new(),
+            strong: false,
+        };
+        assert_eq!(
+            nonadjacent_error_segments(&[item(2), item(2), item(2), item(3), item(3)]),
+            vec![(2, 3)]
+        );
+    }
+
+    #[test]
+    fn review_credential_requires_opinion_and_settled_marker() {
+        let valid = "# 摘要獨立審核憑證\n- 審核者：獨立審核子代理（非寫手）\n- 定案狀態：定案\n## 獨立審核意見\n- 段 1 重複修訂點已刪複述，無其他修訂點。\n## 定案說明\n- 辯論共識，check 合格。\n";
+        assert!(review_credential_issues(valid).is_empty());
+        // 缺定案標記、未定案冒充、空意見段落、寫手自填都擋。
+        assert_eq!(
+            review_credential_issues(&valid.replace("定案狀態：定案", "定案狀態：未定案")).len(),
+            1
+        );
+        assert!(!review_credential_issues("# 摘要獨立審核憑證\n- 定案狀態：定案\n").is_empty());
+        assert!(
+            !review_credential_issues(&valid.replace("獨立審核子代理（非寫手）", "寫手本人"))
+                .is_empty()
+        );
+        assert!(review_credential_issues("").len() >= 3);
     }
 
     #[test]
