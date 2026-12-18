@@ -185,7 +185,7 @@ enum SummaryCommand {
         /// 每段目標漢字數
         #[arg(long = "words-per-segment", default_value_t = 500)]
         words_per_segment: usize,
-        /// 上限容差比例，下限固定為目標 65%
+        /// 上限容差比例，軟下限固定為目標 65%，低於只警告
         #[arg(long, default_value_t = 0.1)]
         tolerance: f64,
     },

@@ -175,8 +175,8 @@ pub fn plan(
             story_chapters: part.len() as u64,
             source_hanzi,
             target_words: target,
-            // 非對稱容差：下限放寬到目標 65%，慢節奏段落不逼複讀灌水，
-            // 上限仍嚴卡防膨脹。
+            // 非對稱容差：min_words 為軟下限，目標 65%，低於只警告，
+            // 災難性底線由 check 依目標 30% 與 50 漢字計算，上限嚴卡防膨脹。
             min_words: py_round(target as f64 * 0.65),
             max_words: py_round(target as f64 * (1.0 + tolerance)),
             batches: segment_batches,
@@ -1202,7 +1202,7 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
             )
         };
         let mut pack = format!(
-            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，範圍 {}-{} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
+            "# 段 {} Ch. {}-{} 素材包\n\n目標 {} 字，軟下限 {} 字（低於只警告，禁止回填湊字），上限 {} 字。只用本包事實寫本段，包外章節與實體不得寫入，未明者寫未明。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體\n\n",
             segment.segment,
             segment.start,
             segment.end,
@@ -1377,6 +1377,35 @@ fn citations_sidecar(parsed: &[ParsedSegment]) -> String {
     schema::dump(&serde_json::json!({"segments": segments}))
 }
 
+/// 雙層下限。軟下限為 plan min_words（目標 65%），低於只警告不擋交付，
+/// 避免逼寫手回填湊字。災難性底線為目標 30% 與 50 漢字取較嚴者，
+/// 但絕對值不超過軟下限，目標本身很小的尾段不被絕對值反噬。
+/// 低於底線判不合格，防標題式偷懶與輸出截斷。上限維持不合格。
+fn hard_floor(target_words: i64, soft_min: i64) -> i64 {
+    let proportional = py_round(target_words as f64 * 0.30);
+    proportional.max(50.min(soft_min)).max(1)
+}
+
+#[derive(Debug, PartialEq)]
+enum LengthVerdict {
+    Ok,
+    SoftWarning,
+    BelowFloor,
+    AboveMax,
+}
+
+fn length_verdict(words: i64, target_words: i64, soft_min: i64, max_words: i64) -> LengthVerdict {
+    if words > max_words {
+        LengthVerdict::AboveMax
+    } else if words < hard_floor(target_words, soft_min) {
+        LengthVerdict::BelowFloor
+    } else if words < soft_min {
+        LengthVerdict::SoftWarning
+    } else {
+        LengthVerdict::Ok
+    }
+}
+
 fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i32> {
     let content = content.replace("\r\n", "\n");
     let parsed = parse_segments(&content);
@@ -1404,20 +1433,28 @@ fn validate(data: &SummaryPlan, content: &str, evidence: &Evidence) -> Result<i3
         let words = text::hanzi_count(&got.body);
         let min_words = segment.min_words;
         let max_words = segment.max_words;
+        let verdict = length_verdict(words as i64, segment.target_words, min_words, max_words);
         let good = !got.body.is_empty()
             && !got.body.lines().any(|l| l.trim_start().starts_with('#'))
             && got.start == segment.start
             && got.end == segment.end
-            && (min_words..=max_words).contains(&(words as i64));
+            && matches!(verdict, LengthVerdict::Ok | LengthVerdict::SoftWarning);
         ok = ok && good;
         println!(
-            "段 {} Ch. {}-{}：{words} 字（目標 {}，範圍 {min_words}-{max_words}）{}",
+            "段 {} Ch. {}-{}：{words} 字（目標 {}，軟下限 {min_words}，底線 {}，上限 {max_words}）{}",
             segment.segment,
             got.start,
             got.end,
             segment.target_words,
+            hard_floor(segment.target_words, min_words),
             if good { "" } else { " 不合格" }
         );
+        if verdict == LengthVerdict::SoftWarning {
+            println!(
+                "軟下限警告 段 {} Ch. {}-{}：實際 {words} 字，軟下限 {min_words} 字，精簡放行不擋交付，禁止為湊字回填",
+                segment.segment, got.start, got.end
+            );
+        }
     }
     // 引註先驗存在與章號範圍，相似度檢查在剝離引註後進行，
     // 見 bigram_dice 與 adjacent_warnings 內部遮罩。
@@ -1989,6 +2026,54 @@ mod tests {
         assert_eq!(found[0].paragraph, 1);
         assert!(found[0].tail.ends_with('，'));
         assert!(incomplete_sentences(&parsed[1].body).is_empty());
+    }
+
+    #[test]
+    fn length_verdict_three_layers() {
+        // 目標 500，軟下限 325，底線 max(150, 50) = 150，上限 550。
+        assert_eq!(hard_floor(500, 325), 150);
+        assert_eq!(length_verdict(400, 500, 325, 550), LengthVerdict::Ok);
+        // 軟下限以下、底線以上，警告通過不擋交付。
+        assert_eq!(
+            length_verdict(300, 500, 325, 550),
+            LengthVerdict::SoftWarning
+        );
+        assert_eq!(
+            length_verdict(150, 500, 325, 550),
+            LengthVerdict::SoftWarning
+        );
+        // 底線以下不合格，標題式偷懶與截斷擋下。
+        assert_eq!(
+            length_verdict(149, 500, 325, 550),
+            LengthVerdict::BelowFloor
+        );
+        assert_eq!(length_verdict(12, 500, 325, 550), LengthVerdict::BelowFloor);
+        // 上限以上不合格。
+        assert_eq!(length_verdict(551, 500, 325, 550), LengthVerdict::AboveMax);
+        // 目標 100，軟下限 65，底線取 50 漢字絕對值，較 30% 嚴。
+        assert_eq!(hard_floor(100, 65), 50);
+        assert_eq!(length_verdict(49, 100, 65, 110), LengthVerdict::BelowFloor);
+        assert_eq!(length_verdict(60, 100, 65, 110), LengthVerdict::SoftWarning);
+        // 目標很小的尾段，絕對值不超過軟下限，不反噬。
+        assert_eq!(hard_floor(60, 39), 39);
+        assert_eq!(length_verdict(39, 60, 39, 66), LengthVerdict::Ok);
+    }
+
+    #[test]
+    fn soft_min_warning_passes_validation_floor_fails() {
+        let mut seg = segment(1, 1, 1, 20000);
+        seg.target_words = 500;
+        seg.min_words = 325;
+        seg.max_words = 550;
+        let plan = plan_with(vec![seg]);
+        let evidence = Evidence::from_records(Vec::new());
+        let body = |n: usize| format!("## Ch. 1-1\n{}。\n", "甲".repeat(n));
+        // 300 字低於軟下限但高於底線，validate 通過。
+        assert_eq!(validate(&plan, &body(300), &evidence).unwrap(), 0);
+        // 100 字低於底線，不合格。
+        assert_eq!(validate(&plan, &body(100), &evidence).unwrap(), 1);
+        // 551 字超過上限，不合格。
+        assert_eq!(validate(&plan, &body(551), &evidence).unwrap(), 1);
     }
 
     #[test]
