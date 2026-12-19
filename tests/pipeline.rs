@@ -97,7 +97,20 @@ fn stage_batch(book: &Path, batch: usize, start: usize, end: usize) {
 fn pipeline_end_to_end() {
     let dir = fixture_book();
     let book = dir.path();
-    let out = run_ok(book, &["preprocess", "raw/a.txt"]);
+    // 覆寫在 preprocess 時連同 preset 落盤書級快照，之後指令讀快照。
+    let out = run_ok(
+        book,
+        &[
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+            "preprocess",
+            "raw/a.txt",
+        ],
+    );
     assert!(out.contains("34 chapters"), "{out}");
     assert!(out.contains("2 batches"), "{out}");
 
@@ -159,19 +172,7 @@ fn pipeline_end_to_end() {
 
     // 分段摘要 plan 與 check
     // fixture 每章約 12 漢字，預算 120 約 10 章一段。
-    let out = run_ok(
-        book,
-        &[
-            "summary",
-            "plan",
-            "--hanzi-per-segment",
-            "120",
-            "--words-per-segment",
-            "500",
-            "--skeleton-divisor",
-            "0.3",
-        ],
-    );
+    let out = run_ok(book, &["summary", "plan"]);
     assert!(out.contains("4 段"), "{out}");
     let plan: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
@@ -290,7 +291,21 @@ fn staging_md_without_entries_is_rejected() {
 fn summary_assemble_normalizes_segments() {
     let dir = fixture_book();
     let book = dir.path();
-    run_ok(book, &["preprocess", "raw/a.txt"]);
+    run_ok(
+        book,
+        &[
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+            "--material-ratio",
+            "0.9",
+            "preprocess",
+            "raw/a.txt",
+        ],
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
             .unwrap();
@@ -302,19 +317,7 @@ fn summary_assemble_normalizes_segments() {
         b1["end"].as_u64().unwrap() as usize,
     );
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
-    run_ok(
-        book,
-        &[
-            "summary",
-            "plan",
-            "--hanzi-per-segment",
-            "120",
-            "--words-per-segment",
-            "500",
-            "--skeleton-divisor",
-            "0.3",
-        ],
-    );
+    run_ok(book, &["summary", "plan"]);
     run_ok(book, &["summary", "material"]);
     let first =
         std::fs::read_to_string(book.join("staging/summary_material/segment_001.md")).unwrap();
@@ -397,43 +400,13 @@ fn summary_assemble_normalizes_segments() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("段 2 缺少"));
     let old_plan = std::fs::read(book.join("staging/summary_plan.json")).unwrap();
-    assert!(
-        !run(
-            book,
-            &[
-                "summary",
-                "plan",
-                "--hanzi-per-segment",
-                "120",
-                "--words-per-segment",
-                "500",
-                "--skeleton-divisor",
-                "0.3"
-            ]
-        )
-        .status
-        .success()
-    );
+    assert!(!run(book, &["summary", "plan"]).status.success());
     assert_eq!(
         std::fs::read(book.join("staging/summary_plan.json")).unwrap(),
         old_plan
     );
     write(&slice_path, &slice);
-    run_ok(
-        book,
-        &[
-            "summary",
-            "plan",
-            "--hanzi-per-segment",
-            "120",
-            "--words-per-segment",
-            "500",
-            "--skeleton-divisor",
-            "0.3",
-            "--material-ratio",
-            "0.9",
-        ],
-    );
+    run_ok(book, &["summary", "plan"]);
     let capped: serde_json::Value =
         serde_json::from_slice(&std::fs::read(book.join("staging/summary_plan.json")).unwrap())
             .unwrap();
@@ -744,4 +717,121 @@ fn reading_text_is_converted_once_and_hashed_as_written() {
             manifest[key][0]["sha"]
         );
     }
+}
+
+#[test]
+fn book_config_snapshot_locks_preset() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["--preset", "detailed", "preprocess", "raw/a.txt"]);
+    // preprocess 落盤書級快照，含 preset 與 detailed 數值。
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(snapshot["preset"], "detailed");
+    assert_eq!(snapshot["l1"]["quotes_min"], 5);
+    assert_eq!(snapshot["l1"]["quotes_max"], 12);
+    assert_eq!(snapshot["state"]["state_target_bytes"], 12288);
+    // 後續指令不帶 preset 讀快照不降檔，brief 數字與快照一致。
+    let out = run_ok(book, &["stages", "next"]);
+    assert!(out.contains("preset detailed"), "{out}");
+    assert!(out.contains("引文 5 到 12 則"), "{out}");
+    assert!(out.contains("rolling state 目標 12288 bytes"), "{out}");
+    // 明確給同檔 preset 放行。
+    run_ok(book, &["--preset", "detailed", "stages", "status"]);
+    // 明確給不同 preset 報錯，訊息列快照值與 CLI 值。
+    let denied = run(book, &["--preset", "default", "stages", "status"]);
+    assert!(!denied.status.success());
+    let text = String::from_utf8_lossy(&denied.stderr);
+    assert!(text.contains("書級快照"), "{text}");
+    assert!(
+        text.contains("preset：快照 \"detailed\" ≠ CLI \"default\""),
+        "{text}"
+    );
+    // 明確給不同覆寫同樣報錯。
+    let denied = run(book, &["--tolerance", "0.2", "stages", "status"]);
+    assert!(!denied.status.success());
+    let text = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        text.contains("summary.tolerance：快照 0.1 ≠ CLI 0.2"),
+        "{text}"
+    );
+}
+
+#[test]
+fn old_book_without_snapshot_falls_back_with_notice() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(book, &["--preset", "detailed", "preprocess", "raw/a.txt"]);
+    // 模擬舊書目錄：移除快照，退回 CLI 設定並印提示，不破壞產出。
+    std::fs::remove_file(book.join("state/config.json")).unwrap();
+    let out = run(book, &["stages", "status"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("無書級設定快照"), "{text}");
+    assert!(text.contains("preset default"), "{text}");
+    // 明確給 preset 時照 CLI 執行，brief 數字跟著 CLI。
+    let out = run_ok(book, &["--preset", "detailed", "stages", "next"]);
+    assert!(out.contains("引文 5 到 12 則"), "{out}");
+    // preprocess --append 補落盤快照，之後不帶 preset 也不降檔。
+    run_ok(
+        book,
+        &[
+            "--preset",
+            "detailed",
+            "preprocess",
+            "raw/a.txt",
+            "--append",
+        ],
+    );
+    assert!(book.join("state/config.json").exists());
+    let out = run_ok(book, &["stages", "next"]);
+    assert!(out.contains("preset detailed"), "{out}");
+}
+
+#[test]
+fn detailed_twelve_quotes_pass_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    // 12 句相異引文，detailed 上限 12 則，舊寫死 3–8 會擋。
+    let lines: Vec<String> = (1..=12).map(|n| format!("第{n}句話落在湖面上。")).collect();
+    let raw = format!("第一章 開端\n{}\n", lines.join("\n"));
+    write(&book.join("raw/a.txt"), &raw);
+    run_ok(book, &["--preset", "detailed", "preprocess", "raw/a.txt"]);
+    let quotes: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| {
+            serde_json::json!({
+                "text": line, "chapter": 1, "speaker": "旁白",
+                "context": "正常", "purpose": "映照"
+            })
+        })
+        .collect();
+    let entries = serde_json::json!({
+        "batch": 1,
+        "title": "湖面",
+        "skeleton": "[FACT] 湖面十二句依序落下（Ch. 1）。",
+        "breakpoint": "無",
+        "motif": "無",
+        "mirror": "對照",
+        "callback": "回扣湖面",
+        "quotes": quotes,
+        "exits": [],
+        "doubts": "無",
+        "state": {
+            "active": [{"id": "E001", "text": "旅人看湖"}],
+            "threads": [{"id": "F001", "status": "未解", "text": "湖"}]
+        },
+        "delta": [
+            {"record_type": "entity", "id": "E001", "name": "旅人", "aliases": [], "category": "character", "status": "active", "chapter": 1, "note": "看湖"},
+            {"record_type": "foreshadowing", "id": "F001", "title": "湖", "status": "未解", "chapter": 1, "related_entities": ["E001"], "note": "來歷"}
+        ]
+    });
+    write(
+        &book.join("staging/L1_batch_001.entries.json"),
+        &serde_json::to_string_pretty(&entries).unwrap(),
+    );
+    // 不帶 --preset，verify 讀快照 detailed，12 則引文通過。
+    let out = run_ok(book, &["verify", "1", "--selfcheck"]);
+    assert!(out.contains("12 quotes"), "{out}");
 }

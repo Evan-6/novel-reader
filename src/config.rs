@@ -242,30 +242,40 @@ impl ResolvedConfig {
         }
     }
 
+    /// 由 preset 加覆寫解算新設定。主流程多以快照為底疊加覆寫，
+    /// 本函數供測試與無快照新書的等價路徑使用。
+    #[allow(dead_code)]
     pub fn resolve(preset: Preset, overrides: &Overrides) -> Result<Self> {
         let mut cfg = Self::from_preset(preset);
+        cfg.apply_overrides(overrides)?;
+        Ok(cfg)
+    }
+
+    /// 把 CLI 覆寫套到既有設定上並驗證。書級快照比對與
+    /// --force 重匯入沿用快照時，只疊加本次明確給的覆寫，
+    /// 快照原有的覆寫不遺失。
+    pub fn apply_overrides(&mut self, overrides: &Overrides) -> Result<()> {
         if let Some(v) = overrides.hanzi_per_segment {
-            cfg.summary.hanzi_per_segment = v;
+            self.summary.hanzi_per_segment = v;
+            if overrides.words_per_segment.is_none() {
+                // 未覆寫每段字數時依成品壓縮比隨分段預算縮放。
+                self.summary.words_per_segment =
+                    ((v as f64 / self.l1.finished_ratio).round() as usize).max(1);
+            }
         }
         if let Some(v) = overrides.words_per_segment {
-            cfg.summary.words_per_segment = v;
-        } else {
-            // 未覆寫每段字數時依成品壓縮比隨分段預算縮放。
-            cfg.summary.words_per_segment =
-                ((cfg.summary.hanzi_per_segment as f64 / cfg.l1.finished_ratio).round() as usize)
-                    .max(1);
+            self.summary.words_per_segment = v;
         }
         if let Some(v) = overrides.material_ratio_cap {
-            cfg.summary.material_ratio_cap = v;
+            self.summary.material_ratio_cap = v;
         }
         if let Some(v) = overrides.tolerance {
-            cfg.summary.tolerance = v;
+            self.summary.tolerance = v;
         }
         if let Some(v) = overrides.skeleton_divisor {
-            cfg.l1.skeleton_divisor = v;
+            self.l1.skeleton_divisor = v;
         }
-        cfg.validate()?;
-        Ok(cfg)
+        self.validate()
     }
 
     /// 啟動前合法性檢查。軟下限小於目標小於上限，推導素材不低於
@@ -311,6 +321,46 @@ impl ResolvedConfig {
     /// 設定快照，序列化進產物 metadata。
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("ResolvedConfig 可序列化")
+    }
+
+    /// 與另一份設定的欄位差異，逐項列「路徑：本值 ≠ 對方值」。
+    /// 書級快照與 CLI 明確給的 preset 或覆寫不一致時，錯誤訊息用。
+    pub fn diff(&self, other: &Self) -> Vec<String> {
+        fn walk(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
+            match (a, b) {
+                (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
+                    for (key, value) in x {
+                        let child = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        walk(
+                            &child,
+                            value,
+                            y.get(key).unwrap_or(&serde_json::Value::Null),
+                            out,
+                        );
+                    }
+                }
+                _ if a != b => out.push(format!("{path}：快照 {a} ≠ CLI {b}")),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk("", &self.snapshot(), &other.snapshot(), &mut out);
+        out
+    }
+}
+
+impl Overrides {
+    /// CLI 是否明確給了任一覆寫。
+    pub fn any(&self) -> bool {
+        self.hanzi_per_segment.is_some()
+            || self.words_per_segment.is_some()
+            || self.material_ratio_cap.is_some()
+            || self.tolerance.is_some()
+            || self.skeleton_divisor.is_some()
     }
 }
 

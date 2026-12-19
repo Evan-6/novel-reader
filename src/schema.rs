@@ -9,7 +9,27 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::config::ResolvedConfig;
 use crate::text;
+
+/// 書級設定快照。preprocess 落盤，之後所有指令讀快照為準，
+/// preset 跟著書走，不依賴每條指令帶 --preset。
+pub const CONFIG_SNAPSHOT: &str = "state/config.json";
+
+/// 讀書級設定快照。無快照回 None（舊書目錄相容路徑）。
+pub fn load_book_config() -> Result<Option<ResolvedConfig>> {
+    if !Path::new(CONFIG_SNAPSHOT).exists() {
+        return Ok(None);
+    }
+    let cfg: ResolvedConfig = load_typed(CONFIG_SNAPSHOT)?;
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
+/// 落盤書級設定快照，原子寫入。
+pub fn save_book_config(cfg: &ResolvedConfig) -> Result<()> {
+    write(CONFIG_SNAPSHOT, &dump_typed(cfg))
+}
 
 pub fn check(ok: bool, msg: impl Into<String>) -> Result<()> {
     if ok { Ok(()) } else { bail!("{}", msg.into()) }
@@ -114,6 +134,7 @@ impl DocumentKind {
         // 閱讀本已逐段轉換並計算雜湊，清單中的來源路徑也必須原樣保留。
         if path.starts_with("raw/")
             || path == "state/manifest.json"
+            || path == CONFIG_SNAPSHOT
             || path == "progress.json"
             || path == ".transaction"
         {

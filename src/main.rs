@@ -27,9 +27,26 @@ struct Cli {
     /// 書目錄，預設目前目錄
     #[arg(long, global = true)]
     book: Option<PathBuf>,
-    /// 密度檔位，compact 150:1、default 90:1、detailed 60:1
-    #[arg(long, global = true, default_value = "default")]
-    preset: String,
+    /// 密度檔位，compact 150:1、default 90:1、detailed 60:1。
+    /// preprocess 時連同覆寫落盤書級快照，之後指令讀快照，
+    /// 明確給了與快照不同的 preset 或覆寫會報錯擋下。
+    #[arg(long, global = true)]
+    preset: Option<String>,
+    /// 每段原文漢字預算覆寫，章節邊界對齊
+    #[arg(long = "hanzi-per-segment", global = true)]
+    hanzi_per_segment: Option<usize>,
+    /// 每段原估漢字數覆寫，實際目標另受段內素材量限制
+    #[arg(long = "words-per-segment", global = true)]
+    words_per_segment: Option<usize>,
+    /// 防灌水上限倍率覆寫（0.9 到 1.2），不作產出目標
+    #[arg(long = "material-ratio", global = true)]
+    material_ratio: Option<f64>,
+    /// 上限容差比例覆寫
+    #[arg(long, global = true)]
+    tolerance: Option<f64>,
+    /// 骨架除數覆寫，素材必大於成品仍由啟動檢查把關
+    #[arg(long = "skeleton-divisor", global = true)]
+    skeleton_divisor: Option<f64>,
     #[command(subcommand)]
     command: Command,
 }
@@ -181,24 +198,8 @@ enum StagesCommand {
 
 #[derive(Subcommand)]
 enum SummaryCommand {
-    /// 依已驗收章節產出分段摘要計畫
-    Plan {
-        /// 每段原文漢字預算覆寫，章節邊界對齊
-        #[arg(long = "hanzi-per-segment")]
-        hanzi_per_segment: Option<usize>,
-        /// 每段原估漢字數覆寫，實際目標另受段內素材量限制
-        #[arg(long = "words-per-segment")]
-        words_per_segment: Option<usize>,
-        /// 防灌水上限倍率覆寫（0.9 到 1.2），不作產出目標
-        #[arg(long)]
-        material_ratio: Option<f64>,
-        /// 上限容差比例覆寫
-        #[arg(long)]
-        tolerance: Option<f64>,
-        /// 骨架除數覆寫，素材必大於成品仍由啟動檢查把關
-        #[arg(long = "skeleton-divisor")]
-        skeleton_divisor: Option<f64>,
-    },
+    /// 依已驗收章節產出分段摘要計畫，密度讀書級快照
+    Plan,
     /// 逐段計漢字並對照計畫容差
     Check {
         /// 摘要檔路徑
@@ -275,12 +276,85 @@ enum LookupCommand {
     },
 }
 
+/// 解析本書生效設定。優先序：書級快照 state/config.json 為準，
+/// CLI 未給 preset 與覆寫時用快照不降檔。CLI 明確給了與快照
+/// 不同的 preset 或覆寫直接報錯，訊息列快照值與 CLI 值。
+/// 無快照的舊書退回本次 CLI 設定並印提示。preprocess --force
+/// 重匯入是唯一可換快照的入口，回傳的 cfg 由呼叫端落盤。
+fn resolve_config(
+    cli_preset: Option<&str>,
+    overrides: &config::Overrides,
+    force_reimport: bool,
+) -> Result<config::ResolvedConfig> {
+    let explicit = cli_preset.is_some() || overrides.any();
+    let snapshot = schema::load_book_config()?;
+    match snapshot {
+        Some(snapshot) if !force_reimport => {
+            if explicit {
+                // 明確給的 preset 與快照同檔時，以快照為底疊加覆寫
+                // 再比對，快照原有覆寫不因重複給 preset 而誤報。
+                let mut cli_cfg = match cli_preset {
+                    Some(name) if config::Preset::parse(name)? != snapshot.preset => {
+                        config::ResolvedConfig::from_preset(config::Preset::parse(name)?)
+                    }
+                    _ => snapshot.clone(),
+                };
+                cli_cfg.apply_overrides(overrides)?;
+                let diff = snapshot.diff(&cli_cfg);
+                if !diff.is_empty() {
+                    anyhow::bail!(
+                        "CLI 設定與書級快照 {} 不符，preset 跟著書走，不靜默降檔：\n{}\n要換檔位請 preprocess --force 重匯入（僅無已驗收批次時）",
+                        schema::CONFIG_SNAPSHOT,
+                        diff.join("\n")
+                    );
+                }
+            }
+            Ok(snapshot)
+        }
+        snapshot => {
+            // 無快照，或 --force 重匯入。--force 未明確給 preset 時
+            // 沿用既有快照整份，明確換檔才以新 preset 為底。
+            let mut cfg = match (cli_preset, &snapshot) {
+                (Some(name), _) => {
+                    config::ResolvedConfig::from_preset(config::Preset::parse(name)?)
+                }
+                (None, Some(snapshot)) => snapshot.clone(),
+                (None, None) => config::ResolvedConfig::default(),
+            };
+            if snapshot.is_none()
+                && !force_reimport
+                && std::path::Path::new("state/manifest.json").exists()
+            {
+                eprintln!(
+                    "提示：本書無書級設定快照 {}，本次以 CLI 設定（preset {}）執行。跑 preprocess --append 可補落盤快照，之後指令讀快照為準。",
+                    schema::CONFIG_SNAPSHOT,
+                    cfg.preset.name()
+                );
+            }
+            cfg.apply_overrides(overrides)?;
+            Ok(cfg)
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<i32> {
-    let preset = config::Preset::parse(&cli.preset)?;
-    let cfg = config::ResolvedConfig::resolve(preset, &config::Overrides::default())?;
     if let Some(book) = &cli.book {
         std::env::set_current_dir(book)?;
     }
+    let overrides = config::Overrides {
+        hanzi_per_segment: cli.hanzi_per_segment,
+        words_per_segment: cli.words_per_segment,
+        material_ratio_cap: cli.material_ratio,
+        tolerance: cli.tolerance,
+        skeleton_divisor: cli.skeleton_divisor,
+    };
+    // recover 是發布交易恢復，不因設定不符被擋。
+    let force_reimport = matches!(cli.command, Command::Preprocess { force: true, .. });
+    let cfg = if matches!(cli.command, Command::Recover) {
+        config::ResolvedConfig::default()
+    } else {
+        resolve_config(cli.preset.as_deref(), &overrides, force_reimport)?
+    };
     match cli.command {
         Command::Preprocess {
             file,
@@ -307,6 +381,9 @@ fn run(cli: Cli) -> Result<i32> {
                 force,
                 append,
             )?;
+            // 匯入成功才落盤書級快照。--append 沿用既有快照，
+            // 舊書無快照時以本次 CLI 設定補落盤。
+            schema::save_book_config(&cfg)?;
             for note in prompts::install()? {
                 eprintln!("{note}");
             }
@@ -378,23 +455,7 @@ fn run(cli: Cli) -> Result<i32> {
             orchestrate::next_action(&cfg, failed.as_deref())?;
         }
         Command::Summary { command } => match command {
-            SummaryCommand::Plan {
-                hanzi_per_segment,
-                words_per_segment,
-                material_ratio,
-                tolerance,
-                skeleton_divisor,
-            } => {
-                let cfg = config::ResolvedConfig::resolve(
-                    preset,
-                    &config::Overrides {
-                        hanzi_per_segment,
-                        words_per_segment,
-                        material_ratio_cap: material_ratio,
-                        tolerance,
-                        skeleton_divisor,
-                    },
-                )?;
+            SummaryCommand::Plan => {
                 summary::plan(&cfg)?;
             }
             SummaryCommand::Check { file, plan, fix } => {

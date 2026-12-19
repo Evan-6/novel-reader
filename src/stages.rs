@@ -233,7 +233,7 @@ pub fn dispatch(cfg: &ResolvedConfig, print_output: bool) -> Result<Value> {
          人物與伏筆狀態以記憶包卡片為準，rolling state 只看局勢總覽。\
          實體 ID 優先沿用派發資料 active_entities 的清單，\
          查不到才跑 novel-reader lookup entity 名稱，不要整份 grep index。\
-         第二輪只寫一個條目檔 staging/L1_batch_{i:03}.entries.json，不要手寫 MD，程式組裝切片、state 與 delta。本批骨架上限 {skeleton_max} 漢字，批次原文 {batch_hanzi} 漢字，preset {}，引文 {} 到 {} 則，上限由程式依批次字數給，不要自己猜。\
+         第二輪只寫一個條目檔 staging/L1_batch_{i:03}.entries.json，不要手寫 MD，程式組裝切片、state 與 delta。本批骨架上限 {skeleton_max} 漢字，批次原文 {batch_hanzi} 漢字，preset {}，引文 {} 到 {} 則，rolling state 目標 {} bytes、硬限 {} bytes，上限由程式依書級快照與批次字數給，不要自己猜。\
          第三輪跑 novel-reader verify {i} --selfcheck 並修正剩餘問題。\
          劇透上限 Ch. {stop}，禁止逐行逐章重讀 batch，不執行 publish。\
          完成後回報已讀章號與 batch 檔最後行號，並附 verify --selfcheck 原始輸出尾段，\
@@ -243,6 +243,8 @@ pub fn dispatch(cfg: &ResolvedConfig, print_output: bool) -> Result<Value> {
         cfg.preset.name(),
         cfg.l1.quotes_min,
         cfg.l1.quotes_max,
+        cfg.state.state_target_bytes,
+        cfg.state.state_hard_bytes,
     );
     let data = json!({
         "next": {

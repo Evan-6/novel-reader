@@ -234,7 +234,10 @@ pub fn state_ids(
     let line_re =
         Regex::new(r"^- ([BRMEF][0-9]{3,}) (?:\[(未解|部分回收|已解|確認誤導)\] )?(.{1,40})$")
             .expect("狀態正則固定");
-    schema::check(s.len() <= cfg.state_hard_bytes, "狀態超過硬限")?;
+    schema::check(
+        s.len() <= cfg.state_hard_bytes,
+        format!("狀態超過硬限 {} bytes", cfg.state_hard_bytes),
+    )?;
     let mut section: Option<&str> = None;
     let mut seen: Vec<&str> = Vec::new();
     let mut ids: BTreeSet<String> = BTreeSet::new();
@@ -360,7 +363,10 @@ pub fn archive_state(
         .collect();
     schema::check(
         after_arc || kept.len() <= cfg.state_target_bytes,
-        "歸檔後仍超過 7 KiB，請精簡候選狀態",
+        format!(
+            "歸檔後仍超過 state 目標上限 {} bytes，請精簡候選狀態",
+            cfg.state_target_bytes
+        ),
     )?;
     Ok(kept)
 }
@@ -1251,7 +1257,7 @@ fn read_or_empty(path: &str) -> Result<String> {
 }
 
 /// rolling state 歸檔精簡，對照 Python 版 verify_batch.archive。
-/// 超過 7 KiB 或篇章結束後，移除已解伏筆與非現役實體行。
+/// 超過 state 目標上限或篇章結束後，移除已解伏筆與非現役實體行。
 pub fn archive(
     cfg: &StateConfig,
     state: &str,
@@ -1308,7 +1314,10 @@ pub fn archive(
         .collect();
     schema::check(
         after_arc || kept.len() <= cfg.state_target_bytes,
-        "歸檔後仍超過 7 KiB，請精簡候選狀態",
+        format!(
+            "歸檔後仍超過 state 目標上限 {} bytes，請精簡候選狀態",
+            cfg.state_target_bytes
+        ),
     )?;
     Ok(kept)
 }
@@ -1858,8 +1867,12 @@ fn verify_inner(
     }
     let distinct_starts: HashSet<u64> = found.iter().map(|q| q.start).collect();
     schema::check(
-        (3..=8).contains(&found.len()) && distinct_starts.len() == found.len(),
-        "須有 3–8 則相異引文",
+        (cfg.l1.quotes_min..=cfg.l1.quotes_max).contains(&found.len())
+            && distinct_starts.len() == found.len(),
+        format!(
+            "須有 {}–{} 則相異引文",
+            cfg.l1.quotes_min, cfg.l1.quotes_max
+        ),
     )?;
     state = archive_state(
         &cfg.state,
@@ -1973,6 +1986,38 @@ mod tests {
         let kept = hist_before(vec![record(4), record(5), record(64)], 5);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].chapter(), 4);
+    }
+
+    #[test]
+    fn archive_state_error_prints_actual_limit() {
+        // detailed state 目標 12288 bytes，錯誤訊息印實際上限，
+        // 不寫死 default 的 7 KiB。
+        let cfg = ResolvedConfig::from_preset(crate::config::Preset::Detailed);
+        let manifest = Manifest {
+            path: String::new(),
+            sha: String::new(),
+            encoding: String::new(),
+            chapters: Vec::new(),
+            batches: Vec::new(),
+            ad: None,
+            limit: None,
+            exclude_title: Vec::new(),
+            story_limit: None,
+            extra: BTreeMap::new(),
+        };
+        let err = archive_state(
+            &cfg.state,
+            &"字".repeat(5_000),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &manifest,
+            1,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("12288"), "{err}");
+        assert!(!err.contains("7 KiB"), "{err}");
     }
 
     #[test]

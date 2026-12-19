@@ -41,7 +41,7 @@ novel-reader orchestrate
 novel-reader verify 1 --repair --publish
 ```
 
-密度三檔以成品壓縮比為綱，`--preset compact|default|detailed` 全域參數，預設 default。素材必大於成品，骨架係數依乾淨轉換率反推，不逼寫手膨脹湊字。
+密度三檔以成品壓縮比為綱，`--preset compact|default|detailed` 全域參數，preprocess 時連同覆寫落盤書級快照 `state/config.json`，之後指令讀快照為準，不帶 preset 不降檔，明確給了與快照不同的 preset 或覆寫會報錯。素材必大於成品，骨架係數依乾淨轉換率反推，不逼寫手膨脹湊字。
 
 | 檔位 | 成品壓縮比 | 骨架除數 | 每 20,000 原文漢字成品 | 適用 |
 |---|---|---|---|---|
