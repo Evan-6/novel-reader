@@ -1190,3 +1190,97 @@ fn orchestrate_drive_and_status() {
     assert_eq!(status["next_kind"], "program");
     assert_eq!(status["stalled"], false);
 }
+
+#[test]
+fn orchestrate_respond_batches_over_threshold() {
+    // 待修段數超過 10 自動拆批，每批落盤推進，全部批次
+    // 完成才進 recheck，中斷續跑不重派已完成批次。
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(
+        book,
+        &[
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+            "--material-ratio",
+            "0.9",
+            "preprocess",
+            "raw/a.txt",
+            "--limit",
+            "20",
+        ],
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    let b1 = &manifest["batches"][0];
+    stage_batch(
+        book,
+        1,
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+    run_ok(book, &["orchestrate", "drive"]);
+    let plan: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
+    )
+    .unwrap();
+    for segment in plan["segments"].as_array().unwrap() {
+        let n = segment["segment"].as_u64().unwrap();
+        let start = segment["start"].as_u64().unwrap();
+        let words = segment["target_words"].as_u64().unwrap() as usize;
+        write(
+            &book.join(format!("staging/summary_segments/segment_{n:03}.md")),
+            &format!("{}（Ch. {start}）。\n", "字".repeat(words)),
+        );
+    }
+    // 修訂點涵蓋 12 段，超過拆批門檻 10。
+    let points: String = (1..=12)
+        .map(|n| format!("- 段 {n} 勘誤：修訂。\n"))
+        .collect();
+    write(
+        &book.join("staging/summary_review_points.md"),
+        &format!("# 修訂點\n{points}"),
+    );
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"action\": \"summary respond\""), "{out}");
+    assert!(out.contains("\"batch\": 1"), "{out}");
+    assert!(out.contains("\"batches_total\": 2"), "{out}");
+    // 第一批落盤後 drive 派第二批，不重派第一批。
+    write(
+        &book.join("staging/summary_writer_response_batch_01.md"),
+        "# 第 1 批處置\n段 1-10 全接受。\n",
+    );
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"batch\": 2"), "{out}");
+    // 批次未齊時即使彙總回應已落盤也不跳步進 recheck。
+    write(
+        &book.join("staging/summary_writer_response.md"),
+        "# 回應\n全接受。\n",
+    );
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"action\": \"summary respond\""), "{out}");
+    // 第二批落盤後推進 recheck，狀態檔記錄批次進度。
+    write(
+        &book.join("staging/summary_writer_response_batch_02.md"),
+        "# 第 2 批處置\n段 11-12 全接受。\n",
+    );
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"action\": \"summary recheck\""), "{out}");
+    let flow: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_flow.json")).unwrap(),
+    )
+    .unwrap();
+    let batches = flow["batches"].as_array().unwrap();
+    assert!(
+        batches
+            .iter()
+            .any(|b| b["step"] == "writer_response" && b["total"] == 2),
+        "{flow}"
+    );
+}

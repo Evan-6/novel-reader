@@ -339,6 +339,19 @@ struct StepRecord {
 /// 通過當下的交付摘要雜湊，摘要被改動即失效重驗。
 /// step_started_at 供停滯判定，history 記錄每步起訖與產物
 /// digest。舊版狀態檔缺時間欄位時以產物 mtime 補齊推斷。
+/// 拆批派工進度。writer_response 待修段數超過門檻或
+/// recheck 複核段數超過門檻時自動切小批次，每批落盤
+/// 批次檔即推進，全部批次完成才進下一步。中斷後由
+/// 批次檔與本紀錄續跑，不重派已完成批次。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BatchProgress {
+    step: String,
+    total: usize,
+    done: Vec<usize>,
+    #[serde(default)]
+    updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SummaryFlow {
     #[serde(default = "flow_version")]
@@ -358,6 +371,8 @@ struct SummaryFlow {
     updated_at: i64,
     #[serde(default)]
     history: Vec<StepRecord>,
+    #[serde(default)]
+    batches: Vec<BatchProgress>,
 }
 
 fn flow_version() -> u32 {
@@ -383,6 +398,7 @@ impl SummaryFlow {
             step_started_at: 0,
             updated_at: 0,
             history: Vec::new(),
+            batches: Vec::new(),
         }
     }
 
@@ -492,6 +508,81 @@ fn segment_files(plan: &SummaryPlan, dir: &str) -> Vec<String> {
         .collect()
 }
 
+/// 拆批門檻。單次子代理任務太重是尾段停滯的放大器，
+/// 待修段數超過 10 或複核超過 20 自動切小批次。
+const RESPOND_BATCH_MAX: usize = 10;
+const RECHECK_BATCH_MAX: usize = 20;
+
+fn batch_file(step: SummaryStep, batch: usize) -> String {
+    match step {
+        SummaryStep::WriterResponse => {
+            format!("staging/summary_writer_response_batch_{batch:02}.md")
+        }
+        _ => format!("staging/summary_recheck_batch_{batch:02}.md"),
+    }
+}
+
+/// 從修訂點檔解析待修段號。修訂點格式含段號，掃描
+/// 「段」後數字取相異段號排序，不解析散文語意。
+fn point_segments(content: &str) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    let chars: Vec<char> = content.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] != '段' {
+            continue;
+        }
+        let digits: String = chars[i + 1..]
+            .iter()
+            .skip_while(|c| **c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u64>()
+            && n > 0
+            && !out.contains(&n)
+        {
+            out.push(n);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 該步的拆批計畫。回傳每批段號清單，空表示不拆批
+/// （段數未超門檻，單次派工照舊）。
+fn batch_plan(step: SummaryStep, ev: &SummaryEvidence) -> Vec<Vec<u64>> {
+    let (segments, max) = match step {
+        SummaryStep::WriterResponse => {
+            let content = schema::read(REVIEW_POINTS).unwrap_or_default();
+            (point_segments(&content), RESPOND_BATCH_MAX)
+        }
+        SummaryStep::Recheck => {
+            let all: Vec<u64> = ev
+                .plan
+                .as_ref()
+                .map(|p| p.segments.iter().map(|s| s.segment).collect())
+                .unwrap_or_default();
+            (all, RECHECK_BATCH_MAX)
+        }
+        _ => return Vec::new(),
+    };
+    if segments.len() <= max {
+        return Vec::new();
+    }
+    segments.chunks(max).map(|c| c.to_vec()).collect()
+}
+
+/// 已落盤的批次編號（1-based）。
+fn batches_done(step: SummaryStep, plan: &[Vec<u64>]) -> Vec<usize> {
+    (1..=plan.len())
+        .filter(|b| nonempty(&batch_file(step, *b)))
+        .collect()
+}
+
+fn batches_complete(step: SummaryStep, ev: &SummaryEvidence) -> bool {
+    let plan = batch_plan(step, ev);
+    plan.is_empty() || batches_done(step, &plan).len() == plan.len()
+}
+
 fn gather_evidence() -> SummaryEvidence {
     let plan = schema::load_typed::<SummaryPlan>(summary::PLAN)
         .ok()
@@ -572,8 +663,14 @@ impl SummaryEvidence {
                     && (!fresh || self.draft_fresh || flow.locked_ok && self.draft_complete)
             }
             SummaryStep::ReviewPoints => self.points && (!fresh || self.points_fresh),
-            SummaryStep::WriterResponse => self.response && (!fresh || self.response_fresh),
-            SummaryStep::Recheck => self.credential_exists && (!fresh || self.credential_fresh),
+            SummaryStep::WriterResponse => {
+                self.response && (!fresh || self.response_fresh) && batches_complete(step, self)
+            }
+            SummaryStep::Recheck => {
+                self.credential_exists
+                    && (!fresh || self.credential_fresh)
+                    && batches_complete(step, self)
+            }
             SummaryStep::Credential => self.credential_issues.is_empty(),
             SummaryStep::Assemble => self.summary_exists && self.summary_fresh,
             SummaryStep::Check => {
@@ -677,6 +774,27 @@ fn summary_flow_state() -> Result<(SummaryStep, SummaryFlow, SummaryEvidence)> {
         flow.step_started_at = entered_at;
     }
     flow.step = step.name().to_string();
+    // 拆批進度落盤，中斷可續。每批落盤更新時間戳，
+    // status 停留判定以最後批次活動為準不誤報停滯。
+    for batched in [SummaryStep::WriterResponse, SummaryStep::Recheck] {
+        let plan = batch_plan(batched, &ev);
+        if plan.is_empty() {
+            continue;
+        }
+        let done = batches_done(batched, &plan);
+        let updated_at = done
+            .iter()
+            .map(|b| mtime_unix(&batch_file(batched, *b)))
+            .max()
+            .unwrap_or(0);
+        flow.batches.retain(|b| b.step != batched.name());
+        flow.batches.push(BatchProgress {
+            step: batched.name().to_string(),
+            total: plan.len(),
+            done,
+            updated_at,
+        });
+    }
     flow.save()?;
     Ok((step, flow, ev))
 }
@@ -776,32 +894,110 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             json!([]),
             "派一名獨立審核子代理，必須與寫手不同。只讀分段檔、素材包與 prompts/summary_review.md，結構化修訂點寫入 staging/summary_review_points.md，不直接改分段檔。電報腔列修訂點要求整段重排。無修訂點也須落檔明寫。完成後調度者再跑 orchestrate drive。",
         ),
-        SummaryStep::WriterResponse => action(
-            "summary respond",
-            params,
-            json!([
-                REVIEW_POINTS,
-                format!("{MATERIAL_DIR}/"),
-                "prompts/summary.md"
-            ]),
-            json!([format!("{SEGMENTS_DIR}/"), WRITER_RESPONSE]),
-            json!([]),
-            "派原寫手子代理逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。逐點處置寫入 staging/summary_writer_response.md。完成後調度者再跑 orchestrate drive。",
-        ),
-        SummaryStep::Recheck => action(
-            "summary recheck",
-            params,
-            json!([
-                REVIEW_POINTS,
-                WRITER_RESPONSE,
-                format!("{SEGMENTS_DIR}/"),
-                format!("{MATERIAL_DIR}/"),
-                "prompts/summary_review.md"
-            ]),
-            json!([summary::REVIEW_CREDENTIAL]),
-            json!([]),
-            "派原獨立審核子代理複核修訂是否落實，分歧依素材證據裁決。定案後落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填。完成後調度者再跑 orchestrate drive。",
-        ),
+        SummaryStep::WriterResponse => {
+            let plan = batch_plan(step, ev);
+            if plan.is_empty() {
+                action(
+                    "summary respond",
+                    params,
+                    json!([
+                        REVIEW_POINTS,
+                        format!("{MATERIAL_DIR}/"),
+                        "prompts/summary.md"
+                    ]),
+                    json!([format!("{SEGMENTS_DIR}/"), WRITER_RESPONSE]),
+                    json!([]),
+                    "派原寫手子代理逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。逐點處置寫入 staging/summary_writer_response.md。完成後調度者再跑 orchestrate drive。",
+                )
+            } else {
+                let done = batches_done(step, &plan);
+                let batch = (1..=plan.len())
+                    .find(|b| !done.contains(b))
+                    .unwrap_or(plan.len());
+                let segs = &plan[batch - 1];
+                let seg_list = segs
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let mut params = params;
+                params["batch"] = json!(batch);
+                params["batches_total"] = json!(plan.len());
+                params["batch_segments"] = json!(segs);
+                action(
+                    "summary respond",
+                    params,
+                    json!([
+                        REVIEW_POINTS,
+                        format!("{MATERIAL_DIR}/"),
+                        "prompts/summary.md"
+                    ]),
+                    json!([
+                        format!("{SEGMENTS_DIR}/"),
+                        batch_file(step, batch),
+                        WRITER_RESPONSE
+                    ]),
+                    json!([]),
+                    &format!(
+                        "拆批派工第 {batch}/{} 批。派原寫手子代理只處理段 {seg_list} 的修訂點，逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。本批處置寫入 {}。全部批次完成後彙總逐點處置寫入 staging/summary_writer_response.md。每批完成後調度者再跑 orchestrate drive，狀態機自動派下一批，已完成批次不重派。",
+                        plan.len(),
+                        batch_file(step, batch)
+                    ),
+                )
+            }
+        }
+        SummaryStep::Recheck => {
+            let plan = batch_plan(step, ev);
+            if plan.is_empty() {
+                action(
+                    "summary recheck",
+                    params,
+                    json!([
+                        REVIEW_POINTS,
+                        WRITER_RESPONSE,
+                        format!("{SEGMENTS_DIR}/"),
+                        format!("{MATERIAL_DIR}/"),
+                        "prompts/summary_review.md"
+                    ]),
+                    json!([summary::REVIEW_CREDENTIAL]),
+                    json!([]),
+                    "派原獨立審核子代理複核修訂是否落實，分歧依素材證據裁決。定案後落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填。完成後調度者再跑 orchestrate drive。",
+                )
+            } else {
+                let done = batches_done(step, &plan);
+                let batch = (1..=plan.len())
+                    .find(|b| !done.contains(b))
+                    .unwrap_or(plan.len());
+                let segs = &plan[batch - 1];
+                let seg_list = segs
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let mut params = params;
+                params["batch"] = json!(batch);
+                params["batches_total"] = json!(plan.len());
+                params["batch_segments"] = json!(segs);
+                action(
+                    "summary recheck",
+                    params,
+                    json!([
+                        REVIEW_POINTS,
+                        WRITER_RESPONSE,
+                        format!("{SEGMENTS_DIR}/"),
+                        format!("{MATERIAL_DIR}/"),
+                        "prompts/summary_review.md"
+                    ]),
+                    json!([batch_file(step, batch), summary::REVIEW_CREDENTIAL]),
+                    json!([]),
+                    &format!(
+                        "拆批派工第 {batch}/{} 批。派原獨立審核子代理只複核段 {seg_list} 的修訂是否落實，分歧依素材證據裁決，本批複核結果寫入 {}。全部批次完成後彙總落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填，批次未齊憑證不算完成。每批完成後調度者再跑 orchestrate drive，狀態機自動派下一批，已完成批次不重派。",
+                        plan.len(),
+                        batch_file(step, batch)
+                    ),
+                )
+            }
+        }
         SummaryStep::Credential => action(
             "summary credential",
             params,
@@ -1062,6 +1258,12 @@ pub fn status(cfg: &ResolvedConfig) -> Result<Value> {
             "stalled": stalled,
             "wake": stalled,
             "brief": action["brief"],
+            "batches": flow.batches.iter().map(|b| json!({
+                "step": b.step,
+                "total": b.total,
+                "done": b.done,
+                "updated_at": b.updated_at,
+            })).collect::<Vec<_>>(),
             "history": flow.history.iter().map(|r| json!({
                 "step": r.step,
                 "started_at": r.started_at,
@@ -1085,6 +1287,13 @@ mod tests {
         assert!(window_due(&ResolvedConfig::default(), 300, 0, 1000));
         assert!(window_due(&ResolvedConfig::default(), 100, 0, 100));
         assert!(!window_due(&ResolvedConfig::default(), 100, 100, 100));
+    }
+
+    #[test]
+    fn point_segments_parsed_and_deduped() {
+        let content = "段 3 勘誤。段12 補漏。段 3 重複。Ch. 40 段 7 電報腔。";
+        assert_eq!(point_segments(content), vec![3, 7, 12]);
+        assert!(point_segments("無修訂點").is_empty());
     }
 
     #[test]
