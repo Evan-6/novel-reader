@@ -807,11 +807,39 @@ fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameG
                         .expect("變體組非空")
                         .clone(),
                 };
-                groups.push(NameGroup {
-                    id: record.id.clone(),
-                    chosen,
-                    variants: group,
-                });
+                // 歷時稱號防誤併：aliases 混有字形變體與歷時稱號、
+                // 組織舊名，改名前後都正確，只看編輯距離會把舊稱
+                // 收斂成新稱改壞事實。變體在段內素材出現次數達選定
+                // 寫法三成以上且量級相近（不超過選定寫法三倍）時，
+                // 視為獨立稱號不統一。選定寫法在段內缺席而變體有
+                // 出現時同樣保護，段內只用舊稱是時序正確的寫法。
+                // 少數異體（低於三成）照舊收斂。變體壓倒性高頻
+                // （超過三倍）是暱稱通稱，仍收斂到 canonical 正式名，
+                // 不讓對白暱稱取代敘述正式名。代價是真異體若兩邊
+                // 量級相近會漏統一，摘要留兩種寫法，輕於改壞事實。
+                let chosen_count = slices.matches(chosen.as_str()).count();
+                let variants: Vec<String> = group
+                    .into_iter()
+                    .filter(|form| {
+                        if form == &chosen {
+                            return true;
+                        }
+                        let count = slices.matches(form.as_str()).count();
+                        let independent_title = if chosen_count == 0 {
+                            count > 0
+                        } else {
+                            count * 10 >= chosen_count * 3 && count <= chosen_count * 3
+                        };
+                        !independent_title
+                    })
+                    .collect();
+                if variants.len() > 1 {
+                    groups.push(NameGroup {
+                        id: record.id.clone(),
+                        chosen,
+                        variants,
+                    });
+                }
             }
         }
         // 音譯專名的裡是異體寫法，里才是音譯字形，例如
@@ -2489,6 +2517,48 @@ mod tests {
         assert_eq!(group.chosen, "甲乙丙丁");
         let (out, _) = unify_names("甲乙親逼問他，甲乙丙丁隨後離開。", &groups);
         assert_eq!(out, "甲乙丙丁逼問他，甲乙丙丁隨後離開。");
+    }
+
+    #[test]
+    fn temporal_titles_not_merged_minority_variants_still_merged() {
+        // 合成案例，不綁任何作品詞彙。實體別名混有歷時稱號與
+        // 少數異體：舊稱與新稱在素材量級相近時各自保留，少數
+        // 異體照舊收斂到選定寫法。
+        let record: EntityRecord = serde_json::from_value(serde_json::json!({
+            "id": "E01", "record_type": "entity", "name": "甲乙丙主",
+            "aliases": ["甲乙丙子", "甲乙丙王"], "chapter": 1, "note": "",
+            "status": "active", "category": "character"
+        }))
+        .unwrap();
+        let latest: BTreeMap<&str, &EntityRecord> =
+            [(record.id.as_str(), &record)].into_iter().collect();
+        // 新稱 2 次、舊稱 1 次（達三成且量級相近），異體 0 次。
+        let slices = "甲乙丙主繼位。甲乙丙主下令。舊稱甲乙丙子曾護送他。";
+        let groups = name_groups(latest.clone(), slices);
+        let (out, _) = unify_names("甲乙丙子護送他，甲乙丙主繼位，甲乙丙王退場。", &groups);
+        assert_eq!(out, "甲乙丙子護送他，甲乙丙主繼位，甲乙丙主退場。");
+        assert!(name_variant_hits(&out, &groups).is_empty());
+        // 選定寫法段內缺席、舊稱有出現時保護舊稱不被改成新稱。
+        let org: EntityRecord = serde_json::from_value(serde_json::json!({
+            "id": "E02", "record_type": "entity", "name": "丁戊己庚辛",
+            "aliases": ["丁戊己壬"], "chapter": 1, "note": "",
+            "status": "organization", "category": "organization"
+        }))
+        .unwrap();
+        let latest: BTreeMap<&str, &EntityRecord> = [(org.id.as_str(), &org)].into_iter().collect();
+        let groups = name_groups(latest, "他暫掌丁戊己壬。");
+        let (out, notes) = unify_names("他暫掌丁戊己壬。", &groups);
+        assert_eq!(out, "他暫掌丁戊己壬。");
+        assert!(notes.is_empty());
+        // 少數異體低於三成照舊收斂。
+        let slices = "甲乙丙主繼位。".repeat(10) + "甲乙丙子出現一次。";
+        let groups = name_groups(latest_or(&record), &slices);
+        let (out, _) = unify_names("甲乙丙子護送他。", &groups);
+        assert_eq!(out, "甲乙丙主護送他。");
+    }
+
+    fn latest_or(record: &EntityRecord) -> BTreeMap<&str, &EntityRecord> {
+        [(record.id.as_str(), record)].into_iter().collect()
     }
 
     #[test]
