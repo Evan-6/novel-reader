@@ -133,6 +133,12 @@ fn needs_rewrite(start: u64, end: u64, tail: Option<(u64, u64)>) -> bool {
     }
 }
 
+/// 災難上限，段內實際素材漢字乘倍率取整數下限，
+/// 超過視為膨脹灌水。素材為零時回傳 0 表示無法判定。
+fn hard_ceiling(cfg: &SummaryBudgetConfig, material_hanzi: u64) -> i64 {
+    (material_hanzi as f64 * cfg.hard_ceiling_material_ratio).floor() as i64
+}
+
 /// 先按原文估算，再逐段以可用素材封頂，餘額不轉給其他段。
 fn set_budget(
     cfg: &SummaryBudgetConfig,
@@ -148,7 +154,11 @@ fn set_budget(
     segment.material_hanzi = material;
     segment.target_words = target;
     segment.min_words = py_round(target as f64 * cfg.soft_floor_ratio);
-    segment.max_words = py_round(target as f64 * (1.0 + cfg.tolerance));
+    // 雙層上限與雙層下限對稱。軟上限錨目標，超過只警告，
+    // 寫手不為壓字數砍文法黏著劑。災難上限錨實際素材，
+    // 超過視為膨脹灌水 Hard Fail。
+    segment.max_words = py_round(target as f64 * cfg.soft_ceiling_ratio);
+    segment.hard_max_words = hard_ceiling(cfg, material);
     Ok(())
 }
 
@@ -157,7 +167,8 @@ pub fn plan(cfg: &ResolvedConfig) -> Result<SummaryPlan> {
     let hanzi_per_segment = cfg.summary.hanzi_per_segment;
     let words_per_segment = cfg.summary.words_per_segment;
     let material_ratio = cfg.summary.material_ratio_cap;
-    let tolerance = cfg.summary.tolerance;
+    // plan 頂層 tolerance 保留舊欄位相容，值為軟上限容差。
+    let tolerance = cfg.summary.soft_ceiling_ratio - 1.0;
 
     // 重跑 plan 前先讀舊 plan，尾段未滿段時新段落需標記重寫。
     let old = if Path::new(PLAN).exists() {
@@ -222,6 +233,7 @@ pub fn plan(cfg: &ResolvedConfig) -> Result<SummaryPlan> {
             target_words: 0,
             min_words: 0,
             max_words: 0,
+            hard_max_words: 0,
             batches: segment_batches,
             rewrite: needs_rewrite(start, end, tail),
             extra: Default::default(),
@@ -249,18 +261,20 @@ pub fn plan(cfg: &ResolvedConfig) -> Result<SummaryPlan> {
     let mut total_material = 0;
     let mut total_raw = 0;
     let mut total_min = 0;
+    let mut total_soft_max = 0;
     for segment in &mut data.segments {
         let material = evidence.material_hanzi(segment);
         set_budget(&cfg.summary, segment, material)?;
         total_material += material;
         total_raw += segment.raw_target_words;
         total_min += segment.min_words;
+        total_soft_max += segment.max_words;
         data.total_target_words += segment.target_words;
     }
     data.extra.insert("config".to_string(), cfg.snapshot());
     schema::write_document(PLAN, &schema::dump_typed(&data))?;
     println!(
-        "{} 段，素材 {total_material} 漢字，原估 {total_raw} 字，總目標 {} 字，軟下限合計 {total_min} 字，覆蓋 Ch. {} - {}（正文 {} 章）",
+        "{} 段，素材 {total_material} 漢字，原估 {total_raw} 字，總目標 {} 字，軟下限合計 {total_min} 字，軟上限合計 {total_soft_max} 字，覆蓋 Ch. {} - {}（正文 {} 章）",
         data.segments.len(),
         data.total_target_words,
         data.segments[0].start,
@@ -1347,11 +1361,34 @@ fn redact_future_names(note: &str, future_names: &[String], material_text: &str)
     out
 }
 
+/// 素材包標頭字數說明。軟下限到軟上限是密度錨點不是配額，
+/// 兩端超過都只警告，事件因果完整與現代漢語自然通順優先於
+/// 貼近建議字數。災難上限只擋膨脹灌水。
+fn material_header(
+    cfg: &SummaryBudgetConfig,
+    segment: &SummarySegment,
+    evidence_material_hanzi: u64,
+) -> String {
+    let (soft_max, hard_max) = effective_ceilings(cfg, segment, evidence_material_hanzi);
+    let material = if segment.material_hanzi > 0 {
+        segment.material_hanzi
+    } else {
+        evidence_material_hanzi
+    };
+    format!(
+        "段內素材 {material} 漢字，參考區間 {}-{soft_max} 字，目標 {} 字僅供參考，災難上限 {hard_max} 字。事件覆蓋與句子通順優先，寫完即停筆。低於軟下限或超過軟上限都只警告不擋交付，禁止回填湊字，也不為壓字數省略並列人名連接詞、主語或必要謂語。單段事件過密允許超出軟上限把句子寫順，遠超篇幅時略去無關主線推進的瑣碎明細，絕不靠刪文法字元硬塞。只有超過災難上限才不合格。",
+        segment.min_words, segment.target_words
+    )
+}
+
 /// 產出分段素材包，每段一檔。寫手與審核者只讀該段素材包，
 /// 不讀切片、recap 與 index 全量。素材只含段章號範圍骨架、
 /// 引證、退場與該時點有效且與素材相關的實體。
-pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
+pub fn material(cfg: &ResolvedConfig, plan_path: &str, out_dir: &str) -> Result<i32> {
     let data = schema::load_typed::<SummaryPlan>(plan_path)?;
+    // 字數門檻依 plan 快照，舊 plan 無快照退回書級快照，
+    // 與 check、assemble 同一優先序。
+    let cfg = plan_config(cfg, &data);
     let evidence = Evidence::load(&data)?;
     if data.material_ratio == 0.0 {
         println!("舊版計畫未依素材量封頂，請重跑 summary plan 和 summary material 更新字數");
@@ -1374,18 +1411,16 @@ pub fn material(plan_path: &str, out_dir: &str) -> Result<i32> {
                 uncovered.join("、")
             )
         };
-        // 標頭給軟下限到上限的參考區間作密度錨點，事件覆蓋
-        // 優先於字數，未寫完不得早停，寫完不得湊字。目標降為
-        // 參考，避免寫手為貼近目標補解釋回音句。
+        // 標頭給軟下限到軟上限的參考區間作密度錨點，事件覆蓋
+        // 與句子通順優先於字數，未寫完不得早停，寫完不得湊字，
+        // 也不為壓進軟上限刪連接詞、主語或謂語。目標降為參考，
+        // 避免寫手為貼近目標補解釋回音句或砍成電報腔。
         let mut pack = format!(
-            "# 段 {} Ch. {}-{} 素材包\n\n段內素材 {} 漢字，參考區間 {}-{} 字，目標 {} 字僅供參考。事件覆蓋優先，寫完即停筆。低於軟下限只警告，禁止回填湊字，超過上限不合格。\n\n只用本包事實，按事件當章已揭露的稱呼敘述。缺載細節直接省略，只有劇情明設的懸念才寫「未明」。正文只留可確認的事件，衝突交審核者記入審核憑證。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體（僅供查核，首見指索引紀錄，遮蔽處省略）\n\n",
+            "# 段 {} Ch. {}-{} 素材包\n\n{}\n\n只用本包事實，按事件當章已揭露的稱呼敘述。缺載細節直接省略，只有劇情明設的懸念才寫「未明」。正文只留可確認的事件，衝突交審核者記入審核憑證。\n\n## 骨架與引證\n\n{}\n{}\n## 該時點有效實體（僅供查核，首見指索引紀錄，遮蔽處省略）\n\n",
             segment.segment,
             segment.start,
             segment.end,
-            evidence.material_hanzi(segment),
-            segment.min_words,
-            segment.max_words,
-            segment.target_words,
+            material_header(&cfg.summary, segment, evidence.material_hanzi(segment)),
             text,
             coverage
         );
@@ -1560,10 +1595,13 @@ fn citations_sidecar(parsed: &[ParsedSegment]) -> String {
     schema::dump(&serde_json::json!({"segments": segments}))
 }
 
-/// 雙層下限。軟下限為 plan min_words（目標 65%），低於只警告不擋交付，
-/// 避免逼寫手回填湊字。災難性底線為目標 30% 與 50 漢字取較嚴者，
-/// 但絕對值不超過軟下限，目標本身很小的尾段不被絕對值反噬。
-/// 低於底線判不合格，防標題式偷懶與輸出截斷。上限維持不合格。
+/// 四段對稱門檻。軟下限為 plan min_words（目標 65%），低於只
+/// 警告不擋交付，避免逼寫手回填湊字。災難下限為目標 30% 與
+/// 50 漢字取較嚴者，但絕對值不超過軟下限，目標本身很小的尾段
+/// 不被絕對值反噬，低於判不合格，防標題式偷懶與輸出截斷。
+/// 軟上限為目標 1.15 倍，超過只警告，事件因果完整與句子通順
+/// 優先，不逼寫手砍文法黏著劑成電報腔。災難上限為實際素材
+/// 1.45 倍，超過判不合格，擋膨脹灌水。倍率以 config 為準。
 fn hard_floor(cfg: &SummaryBudgetConfig, target_words: i64, soft_min: i64) -> i64 {
     let proportional = py_round(target_words as f64 * cfg.hard_floor_ratio);
     proportional
@@ -1574,9 +1612,10 @@ fn hard_floor(cfg: &SummaryBudgetConfig, target_words: i64, soft_min: i64) -> i6
 #[derive(Debug, PartialEq)]
 enum LengthVerdict {
     Ok,
-    SoftWarning,
+    SoftFloorWarning,
+    SoftCeilingWarning,
     BelowFloor,
-    AboveMax,
+    AboveHardCeiling,
 }
 
 fn length_verdict(
@@ -1584,17 +1623,47 @@ fn length_verdict(
     words: i64,
     target_words: i64,
     soft_min: i64,
-    max_words: i64,
+    soft_max: i64,
+    hard_max: i64,
 ) -> LengthVerdict {
-    if words > max_words {
-        LengthVerdict::AboveMax
+    if words > hard_max {
+        LengthVerdict::AboveHardCeiling
+    } else if words > soft_max {
+        LengthVerdict::SoftCeilingWarning
     } else if words < hard_floor(cfg, target_words, soft_min) {
         LengthVerdict::BelowFloor
     } else if words < soft_min {
-        LengthVerdict::SoftWarning
+        LengthVerdict::SoftFloorWarning
     } else {
         LengthVerdict::Ok
     }
+}
+
+/// 本段生效的軟上限與災難上限。新 plan 直接讀欄位。舊 plan 無
+/// hard_max_words，max_words 是舊硬上限不沿用，軟上限改以目標
+/// 乘 config 倍率推導，災難上限以 plan material_hanzi 乘 config
+/// 倍率推導，plan 無素材量時退回證據實測素材量。兩者皆無素材
+/// 量時災難上限無法判定，不硬擋，只剩軟上限警告。
+fn effective_ceilings(
+    cfg: &SummaryBudgetConfig,
+    segment: &SummarySegment,
+    evidence_material_hanzi: u64,
+) -> (i64, i64) {
+    if segment.hard_max_words > 0 {
+        return (segment.max_words, segment.hard_max_words);
+    }
+    let soft_max = py_round(segment.target_words as f64 * cfg.soft_ceiling_ratio).max(1);
+    let material = if segment.material_hanzi > 0 {
+        segment.material_hanzi
+    } else {
+        evidence_material_hanzi
+    };
+    let hard_max = if material > 0 {
+        hard_ceiling(cfg, material).max(1)
+    } else {
+        i64::MAX
+    };
+    (soft_max, hard_max)
 }
 
 /// plan 內有設定快照時以快照為準，鎖住產 plan 當時參數。
@@ -1637,22 +1706,31 @@ fn validate(
     for (segment, got) in segments.iter().zip(parsed.iter()) {
         let words = text::hanzi_count(&got.body);
         let min_words = segment.min_words;
-        let max_words = segment.max_words;
+        let (soft_max, hard_max) =
+            effective_ceilings(&cfg.summary, segment, evidence.material_hanzi(segment));
         let verdict = length_verdict(
             &cfg.summary,
             words as i64,
             segment.target_words,
             min_words,
-            max_words,
+            soft_max,
+            hard_max,
         );
+        // 軟下限與軟上限警告都放行不擋交付，只有災難下限與
+        // 災難上限硬擋。
         let good = !got.body.is_empty()
             && !got.body.lines().any(|l| l.trim_start().starts_with('#'))
             && got.start == segment.start
             && got.end == segment.end
-            && matches!(verdict, LengthVerdict::Ok | LengthVerdict::SoftWarning);
+            && matches!(
+                verdict,
+                LengthVerdict::Ok
+                    | LengthVerdict::SoftFloorWarning
+                    | LengthVerdict::SoftCeilingWarning
+            );
         ok = ok && good;
         println!(
-            "段 {} Ch. {}-{}：{words} 字（目標 {}，軟下限 {min_words}，底線 {}，上限 {max_words}）{}",
+            "段 {} Ch. {}-{}：{words} 字（目標 {}，災難下限 {}，軟下限 {min_words}，軟上限 {soft_max}，災難上限 {hard_max}）{}",
             segment.segment,
             got.start,
             got.end,
@@ -1660,10 +1738,30 @@ fn validate(
             hard_floor(&cfg.summary, segment.target_words, min_words),
             if good { "" } else { " 不合格" }
         );
-        if verdict == LengthVerdict::SoftWarning {
+        if verdict == LengthVerdict::SoftFloorWarning {
             println!(
                 "軟下限警告 段 {} Ch. {}-{}：實際 {words} 字，軟下限 {min_words} 字，精簡放行不擋交付，禁止為湊字回填",
                 segment.segment, got.start, got.end
+            );
+        }
+        if verdict == LengthVerdict::SoftCeilingWarning {
+            println!(
+                "軟上限警告 段 {} Ch. {}-{}：實際 {words} 字，軟上限 {soft_max} 字，事件完整與句子通順優先，放行不擋交付，禁止為壓字數省略連接詞、主語或必要謂語",
+                segment.segment, got.start, got.end
+            );
+        }
+        if verdict == LengthVerdict::AboveHardCeiling {
+            println!(
+                "災難上限不合格 段 {} Ch. {}-{}：實際 {words} 字，災難上限 {hard_max} 字（素材 {} 漢字乘 {}），略去無關主線推進的瑣碎明細後整段重排，絕不靠刪文法字元硬塞",
+                segment.segment,
+                got.start,
+                got.end,
+                if segment.material_hanzi > 0 {
+                    segment.material_hanzi
+                } else {
+                    evidence.material_hanzi(segment)
+                },
+                cfg.summary.hard_ceiling_material_ratio
             );
         }
     }
@@ -2060,6 +2158,7 @@ mod tests {
             target_words: 0,
             min_words: 0,
             max_words: 0,
+            hard_max_words: 0,
             batches: Vec::new(),
             rewrite: false,
             extra: Default::default(),
@@ -2081,11 +2180,16 @@ mod tests {
     }
 
     #[test]
-    fn material_caps_target_and_both_bounds_per_segment() {
+    fn material_caps_target_and_four_thresholds_per_segment() {
         let mut s = segment(1, 1, 1, 20_000);
         s.raw_target_words = 500;
         set_budget(&ResolvedConfig::default().summary, &mut s, 100).unwrap();
-        assert_eq!((s.target_words, s.min_words, s.max_words), (120, 78, 132));
+        // 目標 120，軟下限 65%，軟上限目標 1.15 倍，
+        // 災難上限素材 100 乘 1.45。
+        assert_eq!(
+            (s.target_words, s.min_words, s.max_words, s.hard_max_words),
+            (120, 78, 138, 145)
+        );
         assert_eq!(
             hard_floor(
                 &ResolvedConfig::default().summary,
@@ -2095,7 +2199,10 @@ mod tests {
             50
         );
         set_budget(&ResolvedConfig::default().summary, &mut s, 1_000).unwrap();
-        assert_eq!((s.target_words, s.min_words, s.max_words), (500, 325, 550));
+        assert_eq!(
+            (s.target_words, s.min_words, s.max_words, s.hard_max_words),
+            (500, 325, 575, 1450)
+        );
         set_budget(
             &{
                 let mut c = ResolvedConfig::default().summary;
@@ -2106,14 +2213,17 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!((s.target_words, s.min_words, s.max_words), (1, 1, 1));
+        assert_eq!(
+            (s.target_words, s.min_words, s.max_words, s.hard_max_words),
+            (1, 1, 1, 1)
+        );
         assert!(set_budget(&ResolvedConfig::default().summary, &mut s, 0).is_err());
         // r10 的合計值作單段上界示例，實際分段會分別取整與封頂。
         s.raw_target_words = 23_735;
         set_budget(&ResolvedConfig::default().summary, &mut s, 7_694).unwrap();
         assert_eq!(
-            (s.target_words, s.min_words, s.max_words),
-            (9232, 6001, 10155)
+            (s.target_words, s.min_words, s.max_words, s.hard_max_words),
+            (9232, 6001, 10617, 11156)
         );
     }
 
@@ -2494,81 +2604,125 @@ mod tests {
     }
 
     #[test]
-    fn length_verdict_three_layers() {
-        // 目標 500，軟下限 325，底線 max(150, 50) = 150，上限 550。
+    fn length_verdict_four_thresholds() {
+        let cfg = ResolvedConfig::default().summary;
+        // 目標 500，素材 500：災難下限 150，軟下限 325，
+        // 軟上限 575，災難上限 725。
+        assert_eq!(hard_floor(&cfg, 500, 325), 150);
+        let verdict = |words| length_verdict(&cfg, words, 500, 325, 575, 725);
+        assert_eq!(verdict(400), LengthVerdict::Ok);
+        assert_eq!(verdict(575), LengthVerdict::Ok);
+        // 軟下限以下、災難下限以上，警告通過不擋交付。
+        assert_eq!(verdict(300), LengthVerdict::SoftFloorWarning);
+        assert_eq!(verdict(150), LengthVerdict::SoftFloorWarning);
+        // 災難下限以下不合格，標題式偷懶與截斷擋下。
+        assert_eq!(verdict(149), LengthVerdict::BelowFloor);
+        assert_eq!(verdict(12), LengthVerdict::BelowFloor);
+        // 軟上限以上、災難上限以內只警告，事件過密把句子
+        // 寫順不擋交付。
+        assert_eq!(verdict(576), LengthVerdict::SoftCeilingWarning);
+        assert_eq!(verdict(725), LengthVerdict::SoftCeilingWarning);
+        // 災難上限以上不合格，擋膨脹灌水。
+        assert_eq!(verdict(726), LengthVerdict::AboveHardCeiling);
+        // 目標 100，軟下限 65，災難下限取 50 漢字絕對值，
+        // 較 30% 嚴。軟上限 115，災難上限素材 100 乘 1.45。
+        assert_eq!(hard_floor(&cfg, 100, 65), 50);
         assert_eq!(
-            hard_floor(&ResolvedConfig::default().summary, 500, 325),
-            150
-        );
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 400, 500, 325, 550),
-            LengthVerdict::Ok
-        );
-        // 軟下限以下、底線以上，警告通過不擋交付。
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 300, 500, 325, 550),
-            LengthVerdict::SoftWarning
-        );
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 150, 500, 325, 550),
-            LengthVerdict::SoftWarning
-        );
-        // 底線以下不合格，標題式偷懶與截斷擋下。
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 149, 500, 325, 550),
+            length_verdict(&cfg, 49, 100, 65, 115, 145),
             LengthVerdict::BelowFloor
         );
         assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 12, 500, 325, 550),
-            LengthVerdict::BelowFloor
-        );
-        // 上限以上不合格。
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 551, 500, 325, 550),
-            LengthVerdict::AboveMax
-        );
-        // 目標 100，軟下限 65，底線取 50 漢字絕對值，較 30% 嚴。
-        assert_eq!(hard_floor(&ResolvedConfig::default().summary, 100, 65), 50);
-        assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 49, 100, 65, 110),
-            LengthVerdict::BelowFloor
+            length_verdict(&cfg, 60, 100, 65, 115, 145),
+            LengthVerdict::SoftFloorWarning
         );
         assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 60, 100, 65, 110),
-            LengthVerdict::SoftWarning
+            length_verdict(&cfg, 130, 100, 65, 115, 145),
+            LengthVerdict::SoftCeilingWarning
         );
-        // 目標很小的尾段，絕對值不超過軟下限，不反噬。
-        assert_eq!(hard_floor(&ResolvedConfig::default().summary, 60, 39), 39);
         assert_eq!(
-            length_verdict(&ResolvedConfig::default().summary, 39, 60, 39, 66),
-            LengthVerdict::Ok
+            length_verdict(&cfg, 146, 100, 65, 115, 145),
+            LengthVerdict::AboveHardCeiling
         );
+        // 目標很小的尾段，災難下限絕對值不超過軟下限，不反噬。
+        assert_eq!(hard_floor(&cfg, 60, 39), 39);
+        assert_eq!(length_verdict(&cfg, 39, 60, 39, 69, 87), LengthVerdict::Ok);
     }
 
     #[test]
-    fn soft_min_warning_passes_validation_floor_fails() {
+    fn soft_warnings_pass_validation_hard_thresholds_fail() {
+        // 新 plan：目標 500，軟下限 325，軟上限 575，
+        // 素材 500，災難上限 725。
         let mut seg = segment(1, 1, 1, 20000);
+        seg.material_hanzi = 500;
         seg.target_words = 500;
         seg.min_words = 325;
-        seg.max_words = 550;
+        seg.max_words = 575;
+        seg.hard_max_words = 725;
         let plan = plan_with(vec![seg]);
         let evidence = Evidence::from_records(Vec::new());
         let body = |n: usize| format!("## Ch. 1-1\n{}。\n", "甲".repeat(n));
-        // 300 字低於軟下限但高於底線，validate 通過。
+        let check =
+            |n: usize| validate(&ResolvedConfig::default(), &plan, &body(n), &evidence).unwrap();
+        // 300 字低於軟下限但高於災難下限，警告放行。
+        assert_eq!(check(300), 0);
+        // 600 字超過軟上限但低於災難上限，警告放行不擋交付。
+        assert_eq!(check(600), 0);
+        // 100 字低於災難下限，不合格。
+        assert_eq!(check(100), 1);
+        // 726 字超過災難上限，硬擋不合格。
+        assert_eq!(check(726), 1);
+    }
+
+    #[test]
+    fn old_plan_without_hard_max_derives_ceilings_from_config() {
+        // 舊 plan 無 hard_max_words，max_words 是舊硬上限 550。
+        // 軟上限改以目標 500 乘 1.15 推導 575，災難上限以
+        // plan 素材 500 乘 1.45 推導 725，舊上限不再硬擋。
+        let old: SummaryPlan = serde_json::from_str(
+            r#"{"hanzi_per_segment":20000,"words_per_segment":222,"material_ratio":1.2,"tolerance":0.1,"segments":[{"segment":1,"start":1,"end":1,"story_chapters":1,"source_hanzi":20000,"material_hanzi":500,"raw_target_words":500,"target_words":500,"min_words":325,"max_words":550,"batches":[1]}],"total_target_words":500}"#,
+        )
+        .unwrap();
+        let seg = &old.segments[0];
+        assert_eq!(seg.hard_max_words, 0);
         assert_eq!(
-            validate(&ResolvedConfig::default(), &plan, &body(300), &evidence).unwrap(),
+            effective_ceilings(&ResolvedConfig::default().summary, seg, 0),
+            (575, 725)
+        );
+        let evidence = Evidence::from_records(Vec::new());
+        let body = |n: usize| format!("## Ch. 1-1\n{}。\n", "甲".repeat(n));
+        // 600 字超過舊硬上限 550 與新軟上限 575，只警告放行。
+        assert_eq!(
+            validate(&ResolvedConfig::default(), &old, &body(600), &evidence).unwrap(),
             0
         );
-        // 100 字低於底線，不合格。
+        // 726 字超過推導災難上限，硬擋。
         assert_eq!(
-            validate(&ResolvedConfig::default(), &plan, &body(100), &evidence).unwrap(),
+            validate(&ResolvedConfig::default(), &old, &body(726), &evidence).unwrap(),
             1
         );
-        // 551 字超過上限，不合格。
-        assert_eq!(
-            validate(&ResolvedConfig::default(), &plan, &body(551), &evidence).unwrap(),
-            1
-        );
+        // 素材包標頭同步軟上限語意，不再寫超過上限不合格。
+        let header = material_header(&ResolvedConfig::default().summary, seg, 500);
+        assert!(header.contains("參考區間 325-575 字"), "{header}");
+        assert!(header.contains("災難上限 725 字"), "{header}");
+        assert!(header.contains("超過軟上限都只警告不擋交付"), "{header}");
+        assert!(!header.contains("超過上限不合格"), "{header}");
+    }
+
+    #[test]
+    fn old_plan_config_snapshot_gets_ceiling_defaults() {
+        // plan 快照是舊版 config，無雙層上限欄位，plan_config
+        // 補預設值，不退回 fallback 也不要求手改舊檔。
+        let mut snap = ResolvedConfig::from_preset(crate::config::Preset::Detailed).snapshot();
+        let summary = snap["summary"].as_object_mut().unwrap();
+        summary.remove("soft_ceiling_ratio");
+        summary.remove("hard_ceiling_material_ratio");
+        summary.insert("tolerance".to_string(), serde_json::json!(0.1));
+        let mut plan = plan_with(vec![segment(1, 1, 1, 20000)]);
+        plan.extra.insert("config".to_string(), snap);
+        let cfg = plan_config(&ResolvedConfig::default(), &plan);
+        assert_eq!(cfg.preset, crate::config::Preset::Detailed);
+        assert_eq!(cfg.summary.soft_ceiling_ratio, 1.15);
+        assert_eq!(cfg.summary.hard_ceiling_material_ratio, 1.45);
     }
 
     #[test]

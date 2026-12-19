@@ -98,16 +98,34 @@ pub struct StateConfig {
 }
 
 /// 摘要預算。分段字數由成品壓縮比推導。
+/// 字數門檻四段對稱：災難下限與災難上限 Hard Fail，
+/// 軟下限與軟上限只 Warning 不擋交付。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SummaryBudgetConfig {
     pub hanzi_per_segment: usize,
     pub words_per_segment: usize,
     /// 防灌水上限倍率，只擋膨脹，不作產出目標。
     pub material_ratio_cap: f64,
-    pub tolerance: f64,
+    /// 軟上限倍率，錨點為有效目標。超過只警告，
+    /// 事件因果完整與句子通順優先於貼近建議字數。
+    /// 舊快照無此欄位時補預設值相容讀取。
+    #[serde(default = "default_soft_ceiling_ratio")]
+    pub soft_ceiling_ratio: f64,
+    /// 災難上限倍率，錨點為段內實際素材漢字數。
+    /// 超過視為膨脹灌水，Hard Fail。舊快照缺欄補預設。
+    #[serde(default = "default_hard_ceiling_material_ratio")]
+    pub hard_ceiling_material_ratio: f64,
     pub soft_floor_ratio: f64,
     pub hard_floor_ratio: f64,
     pub hard_floor_min_hanzi: i64,
+}
+
+fn default_soft_ceiling_ratio() -> f64 {
+    1.15
+}
+
+fn default_hard_ceiling_material_ratio() -> f64 {
+    1.45
 }
 
 /// 驗證與 check 門檻。
@@ -210,7 +228,8 @@ impl ResolvedConfig {
                 hanzi_per_segment,
                 words_per_segment: (hanzi_per_segment as f64 / finished_ratio).round() as usize,
                 material_ratio_cap: 1.2,
-                tolerance: 0.1,
+                soft_ceiling_ratio: default_soft_ceiling_ratio(),
+                hard_ceiling_material_ratio: default_hard_ceiling_material_ratio(),
                 soft_floor_ratio: 0.65,
                 hard_floor_ratio: 0.30,
                 hard_floor_min_hanzi: 50,
@@ -270,7 +289,8 @@ impl ResolvedConfig {
             self.summary.material_ratio_cap = v;
         }
         if let Some(v) = overrides.tolerance {
-            self.summary.tolerance = v;
+            // --tolerance 是軟上限容差，軟上限為目標乘 1 加容差。
+            self.summary.soft_ceiling_ratio = 1.0 + v;
         }
         if let Some(v) = overrides.skeleton_divisor {
             self.l1.skeleton_divisor = v;
@@ -278,8 +298,9 @@ impl ResolvedConfig {
         self.validate()
     }
 
-    /// 啟動前合法性檢查。軟下限小於目標小於上限，推導素材不低於
-    /// 目標成品，素材必大於成品不走膨脹。
+    /// 啟動前合法性檢查。四段門檻順序為災難下限小於軟下限小於
+    /// 目標小於軟上限，災難上限高於軟上限對應水準，推導素材不
+    /// 低於目標成品，素材必大於成品不走膨脹。
     pub fn validate(&self) -> Result<()> {
         let s = &self.summary;
         if s.hanzi_per_segment == 0 || s.words_per_segment == 0 {
@@ -288,14 +309,36 @@ impl ResolvedConfig {
         if !(0.9..=1.2).contains(&s.material_ratio_cap) {
             bail!("素材倍率須在 0.9 到 1.2 之間");
         }
-        if !(0.0..1.0).contains(&s.tolerance) {
-            bail!("容差須在 0 與 1 之間");
+        // 門檻順序：災難下限 < 軟下限 < 目標（1.0）< 軟上限。
+        // 非有限值一併擋下。
+        let ordered = s.hard_floor_ratio.is_finite()
+            && s.soft_floor_ratio.is_finite()
+            && s.soft_ceiling_ratio.is_finite()
+            && 0.0 <= s.hard_floor_ratio
+            && s.hard_floor_ratio < s.soft_floor_ratio
+            && s.soft_floor_ratio < 1.0
+            && 1.0 < s.soft_ceiling_ratio;
+        if !ordered {
+            bail!(
+                "字數門檻順序須為災難下限 {} < 軟下限 {} < 目標 1.0 < 軟上限 {}",
+                s.hard_floor_ratio,
+                s.soft_floor_ratio,
+                s.soft_ceiling_ratio
+            );
         }
-        if !(0.0 < s.soft_floor_ratio && s.soft_floor_ratio < 1.0) {
-            bail!("軟下限比例須在 0 與 1 之間，軟下限小於目標");
-        }
-        if s.hard_floor_ratio >= s.soft_floor_ratio {
-            bail!("災難底線比例須小於軟下限比例");
+        // 災難上限錨素材，軟上限錨目標。目標受素材倍率封頂，
+        // 軟上限最高水準為素材乘封頂倍率乘軟上限倍率，災難上限
+        // 倍率須高於此水準，兩層才不會互相打架。
+        if !s.hard_ceiling_material_ratio.is_finite()
+            || s.hard_ceiling_material_ratio <= s.soft_ceiling_ratio * s.material_ratio_cap
+        {
+            bail!(
+                "災難上限倍率 {} 須大於軟上限對應水準 {}（軟上限 {} 乘素材封頂倍率 {}）",
+                s.hard_ceiling_material_ratio,
+                s.soft_ceiling_ratio * s.material_ratio_cap,
+                s.soft_ceiling_ratio,
+                s.material_ratio_cap
+            );
         }
         if self.l1.skeleton_divisor <= 0.0 || self.l1.field_divisor <= 0.0 {
             bail!("骨架與欄位除數須為正");
@@ -428,7 +471,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(cfg.summary.tolerance, 0.2);
+        assert_eq!(cfg.summary.soft_ceiling_ratio, 1.2);
         assert_eq!(cfg.summary.words_per_segment, 333);
     }
 
@@ -438,5 +481,46 @@ mod tests {
         let snap = cfg.snapshot();
         let back: ResolvedConfig = serde_json::from_value(snap).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn old_snapshot_without_ceiling_fields_gets_defaults() {
+        // 舊書級快照與舊 plan 快照只有 tolerance，無雙層上限欄位，
+        // 補預設值相容讀取，不要求手改。
+        let mut snap = ResolvedConfig::default().snapshot();
+        let summary = snap["summary"].as_object_mut().unwrap();
+        summary.remove("soft_ceiling_ratio");
+        summary.remove("hard_ceiling_material_ratio");
+        summary.insert("tolerance".to_string(), serde_json::json!(0.1));
+        let back: ResolvedConfig = serde_json::from_value(snap).unwrap();
+        assert_eq!(back.summary.soft_ceiling_ratio, 1.15);
+        assert_eq!(back.summary.hard_ceiling_material_ratio, 1.45);
+        back.validate().unwrap();
+    }
+
+    #[test]
+    fn threshold_ordering_is_validated() {
+        // 災難下限不小於軟下限、軟下限不小於目標、軟上限不
+        // 大於目標，任一順序錯誤都啟動報錯。
+        for mutate in [
+            |c: &mut ResolvedConfig| c.summary.hard_floor_ratio = 0.65,
+            |c: &mut ResolvedConfig| c.summary.soft_floor_ratio = 1.0,
+            |c: &mut ResolvedConfig| c.summary.soft_ceiling_ratio = 1.0,
+            |c: &mut ResolvedConfig| c.summary.soft_ceiling_ratio = 0.9,
+        ] {
+            let mut cfg = ResolvedConfig::default();
+            mutate(&mut cfg);
+            assert!(cfg.validate().is_err());
+        }
+        // 災難上限倍率須大於軟上限對應水準 1.15 乘 1.2 = 1.38。
+        let mut cfg = ResolvedConfig::default();
+        cfg.summary.hard_ceiling_material_ratio = 1.38;
+        assert!(cfg.validate().is_err());
+        cfg.summary.hard_ceiling_material_ratio = 1.39;
+        cfg.validate().unwrap();
+        // 軟上限拉太高同樣擋下，1.25 乘 1.2 = 1.5 超過 1.45。
+        let mut cfg = ResolvedConfig::default();
+        cfg.summary.soft_ceiling_ratio = 1.25;
+        assert!(cfg.validate().is_err());
     }
 }

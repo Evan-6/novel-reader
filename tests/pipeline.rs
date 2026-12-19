@@ -186,7 +186,9 @@ fn pipeline_end_to_end() {
     assert_eq!(first["raw_target_words"], 500);
     assert_eq!(first["target_words"], 15);
     assert_eq!(first["min_words"], 10);
-    assert_eq!(first["max_words"], 16);
+    // 軟上限目標 15 乘 1.15，災難上限素材 13 乘 1.45 取下限。
+    assert_eq!(first["max_words"], 17);
+    assert_eq!(first["hard_max_words"], 18);
     let total: u64 = plan["segments"]
         .as_array()
         .unwrap()
@@ -327,9 +329,14 @@ fn summary_assemble_normalizes_segments() {
     assert!(last.contains("[Ch. 17-17] 燈亮") && !last.contains("[Ch. 1-1]"));
     assert!(first.contains("方明〔首見 Ch. 1〕") && first.contains("character"));
     assert!(first.contains("缺載細節直接省略") && !first.contains("未明者寫未明"));
-    // 素材包標頭給軟下限到上限參考區間，事件覆蓋優先不湊字不早停。
+    // 素材包標頭給軟下限到軟上限參考區間與災難上限，事件
+    // 因果完整與句子通順優先，超過軟上限只警告不擋交付。
     assert!(
-        first.contains("參考區間") && first.contains("事件覆蓋優先"),
+        first.contains("參考區間")
+            && first.contains("災難上限")
+            && first.contains("事件覆蓋與句子通順優先")
+            && first.contains("超過軟上限都只警告不擋交付")
+            && !first.contains("超過上限不合格"),
         "{first}"
     );
     // 分段檔混入簡體與自帶錯誤標題，組裝時由程式重建。
@@ -436,7 +443,7 @@ fn summary_keeps_review_diagnostics_and_citations_out_of_delivery() {
     );
     write(
         &book.join("accepted/L1_slices/L1_batch_001.md"),
-        "- **表層劇情骨架**：[FACT] 旅人入城（Ch. 20）。旅人自稱白鷺（Ch. 22）。兩人仍在追查委託人（Ch. 23）。",
+        "- **表層劇情骨架**：[FACT] 旅人入城（Ch. 20）。旅人自稱白鷺（Ch. 22）。兩人仍在追查幕後委託人的身分下落（Ch. 23）。",
     );
     write(
         &book.join("index/entities.jsonl"),
@@ -753,9 +760,21 @@ fn book_config_snapshot_locks_preset() {
     assert!(!denied.status.success());
     let text = String::from_utf8_lossy(&denied.stderr);
     assert!(
-        text.contains("summary.tolerance：快照 0.1 ≠ CLI 0.2"),
+        text.contains("summary.soft_ceiling_ratio：快照 1.15 ≠ CLI 1.2"),
         "{text}"
     );
+    // 舊版書級快照無雙層上限欄位、只有 tolerance，補預設值
+    // 相容讀取，不要求手改，指令照常執行。
+    let mut old_snapshot = snapshot.clone();
+    let summary = old_snapshot["summary"].as_object_mut().unwrap();
+    summary.remove("soft_ceiling_ratio");
+    summary.remove("hard_ceiling_material_ratio");
+    summary.insert("tolerance".to_string(), serde_json::json!(0.1));
+    write(
+        &book.join("state/config.json"),
+        &serde_json::to_string(&old_snapshot).unwrap(),
+    );
+    run_ok(book, &["stages", "status"]);
 }
 
 #[test]

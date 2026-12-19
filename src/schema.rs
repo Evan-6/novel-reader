@@ -700,10 +700,17 @@ pub struct SummarySegment {
     pub raw_target_words: i64,
     #[serde(default)]
     pub target_words: i64,
+    /// 軟下限，低於只警告不擋交付。
     #[serde(default)]
     pub min_words: i64,
+    /// 軟上限，超過只警告不擋交付。舊 plan 此欄為舊硬上限，
+    /// 以 hard_max_words 缺失辨識舊檔，改由 config 推導新門檻。
     #[serde(default)]
     pub max_words: i64,
+    /// 災難上限，素材漢字乘災難上限倍率，超過 Hard Fail。
+    /// 舊 plan 無此欄位，預設 0 表示缺失，讀取時推導。
+    #[serde(default)]
+    pub hard_max_words: i64,
     #[serde(default)]
     pub batches: Vec<u64>,
     #[serde(default)]

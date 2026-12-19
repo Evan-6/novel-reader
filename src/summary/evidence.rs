@@ -196,7 +196,8 @@ impl Evidence {
         segment
             .batches
             .iter()
-            .flat_map(|id| &self.batches[id])
+            .filter_map(|id| self.batches.get(id))
+            .flat_map(|items| items.iter())
             .filter(move |s| s.within(segment))
     }
 

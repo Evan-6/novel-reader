@@ -41,7 +41,7 @@ struct Cli {
     /// 防灌水上限倍率覆寫（0.9 到 1.2），不作產出目標
     #[arg(long = "material-ratio", global = true)]
     material_ratio: Option<f64>,
-    /// 上限容差比例覆寫
+    /// 軟上限容差比例覆寫，軟上限為目標乘 1 加容差，預設 0.15，超過只警告
     #[arg(long, global = true)]
     tolerance: Option<f64>,
     /// 骨架除數覆寫，素材必大於成品仍由啟動檢查把關
@@ -469,7 +469,7 @@ fn run(cli: Cli) -> Result<i32> {
                 for note in prompts::install()? {
                     eprintln!("{note}");
                 }
-                return summary::material(&plan, &out);
+                return summary::material(&cfg, &plan, &out);
             }
             SummaryCommand::Assemble {
                 plan,
