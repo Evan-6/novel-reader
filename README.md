@@ -6,10 +6,9 @@
 
 ## 建置
 
-需要 Rust stable（Edition 2024）、Node.js 22 或 26 和 npm。請在專案根目錄執行下列命令。
+需要 Rust stable（Edition 2024）。請在專案根目錄執行下列命令。
 
 ```bash
-npm ci --ignore-scripts
 cargo build --release --locked
 ```
 
@@ -105,7 +104,7 @@ cargo fmt --check
 
 ## 繁簡轉換與引文
 
-閱讀版使用官方 OpenCC 與 opencc-jieba 1.4.2，配置為 `s2tw_jieba.json`。每次命令在本機啟動一個 Node.js 程序並重用詞典，正文不會傳送到網路。執行時需保留 Node.js 及專案的 `node_modules`。搬移專案後可用 `NOVEL_READER_HOME` 指向包含該目錄的專案根目錄。安裝方式適用於官方有提供預編譯套件的平台。
+閱讀本保留原書編碼不預轉，manifest 記錄偵測到的文字系統。繁簡處理採四分法字集閘門，字集由 `scripts/gen_char_tables.py` 自 OpenCC 官方字典推導進版控，執行期不需 Node。重產字表才需 `npm ci` 後跑該腳本。
 
 原始 TXT 保留不動。每章整批傳入，各段獨立分詞並驗證字元長度。閱讀本完成轉換後才計算雜湊，寫入章節與批次檔時沿用相同文字。引文以完整段落的轉換結果按原始座標截取。分詞仍可能誤判量詞、髮色及專名，審核時請對照段內證據。
 

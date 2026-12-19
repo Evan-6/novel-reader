@@ -15,9 +15,9 @@ use crate::schema::{
     dump, dump_typed, load_manifest, load_typed, read, write_document,
 };
 use crate::source::{self, header_re, py_strip};
-use crate::text::{clean, encoding_name};
+use crate::text::encoding_name;
 
-/// 匯入寫入統一走程式正規化，閱讀本只做 s2tw 不動標點與座標。
+/// 匯入寫入統一走程式正規化，閱讀本原編碼不動標點與座標。
 fn write(path: &str, data: &str) -> Result<()> {
     write_document(path, data).map(|_| ())
 }
@@ -513,6 +513,7 @@ pub fn prepare(
         path,
         sha,
         encoding: enc,
+        script: Some(crate::text::detect_script(&raw.iter().collect::<String>()).to_string()),
         chapters: Vec::new(),
         batches: Vec::new(),
         ad: ad.map(str::to_string),
@@ -544,7 +545,8 @@ pub fn prepare(
                 break;
             }
             let num_str = cap[1].to_string();
-            let title = clean(py_strip(&cap[2]));
+            // L0 原編碼：章標照抄原文，不預轉。
+            let title = py_strip(&cap[2]).to_string();
             let story = !patterns.iter().any(|x| x.is_match(&title));
             let num = number(&num_str);
             let chapter_no = m.chapters.len() + 1;
@@ -815,6 +817,7 @@ mod tests {
             path: String::new(),
             sha: String::new(),
             encoding: String::new(),
+            script: Some("traditional".to_string()),
             chapters: vec![ChapterRecord {
                 start: 0,
                 end: spans.last().map_or(0, |span| span[1]),

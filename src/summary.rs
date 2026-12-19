@@ -814,7 +814,7 @@ fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameG
                 });
             }
         }
-        // 音譯專名的裡是 s2tw 過度轉換，里才是音譯字形，例如
+        // 音譯專名的裡是異體寫法，里才是音譯字形，例如
         // 里昂、里卡德這類寫法轉換後變裡昂、裡卡德。index 的
         // name 與 aliases 依契約都是專名與馬甲，不是描述性稱謂，
         // 專名裡的裡一律生成里形變體並選定里形，不硬編碼人名。
@@ -1911,6 +1911,14 @@ fn validate(
                     segment.segment
                 ));
             }
+        }
+        // 一對多簡體字嚴禁盲轉，標位置退回依語意修正。
+        for (at, c) in text::ambiguous_positions(&got.body) {
+            ok = false;
+            println!(
+                "段 {} 第 {at} 字「{c}」為一對多簡體字，程式不盲轉，請依語意改寫為繁體",
+                segment.segment
+            );
         }
         let converted = text::clean(&got.body);
         let groups = groups_for(&converted, evidence, segment);

@@ -1,7 +1,15 @@
-//! 文字層：編碼解碼、OpenCC s2tw、CJK 計數、引文壓縮定位。
+//! 文字層：編碼解碼、四分法字集閘門、CJK 計數、引文壓縮定位。
+//!
+//! 繁簡處理不跑 OpenCC s2tw 全文轉換。對已是繁體的文字跑 s2tw，
+//! STPhrases 詞組失配退回單字表，會把正確繁體洗壞（東征變東徵、
+//! 獲准變獲準、亞爾伯里奇變亞爾伯裡奇）。改用四分法字集閘門，
+//! 字集由 scripts/gen_char_tables.py 自 OpenCC 官方字典推導：
+//! 純簡體一對一字自動轉換，純異體字自動統一台灣正體，純簡體
+//! 一對多字嚴禁盲轉由 check 攔截退回，繁簡共用重疊字本身是合法
+//! 繁體禁止單字轉換。語意消歧歸 LLM，程式只做無歧義字形清洗。
 
 use anyhow::{Result, bail};
-pub(crate) mod converter;
+mod tables;
 
 /// 名稱是否可用於掃描比對。只排除單字，泛稱靠源頭分流與碰撞忽略處理，
 /// 框架不寫死任何題材詞彙。
@@ -9,9 +17,34 @@ pub fn scannable(name: &str) -> bool {
     name.chars().count() >= 2
 }
 
-/// 引號正規化後交由官方 s2tw_jieba 處理。
-fn normalize_quotes(s: &str) -> String {
-    s.chars()
+fn lookup(table: &[(char, char)], c: char) -> Option<char> {
+    table
+        .binary_search_by_key(&c, |(key, _)| *key)
+        .ok()
+        .map(|i| table[i].1)
+}
+
+/// 繁體語境絕對非法的詞組，整詞修復，不觸碰單字退回。
+/// 只收詞形本身不可能合法出現在繁體者，含舊 s2tw 過轉產物
+/// （幹擾、剋制、執唸在台灣正體不存在）。
+const ILLEGAL_PHRASES: [(&str, &str); 6] = [
+    ("之后", "之後"),
+    ("里面", "裡面"),
+    ("干燥", "乾燥"),
+    ("幹擾", "干擾"),
+    ("剋制", "克制"),
+    ("執唸", "執念"),
+];
+
+/// 四分法閘門：引號正規化、非法詞組修復、純簡體一對一與異體字
+/// 自動轉換。一對多簡體字與重疊字原樣保留，前者由 check 攔截，
+/// 後者本身是合法繁體。冪等，正確繁體輸入原樣輸出。
+pub fn clean(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    let quoted: String = s
+        .chars()
         .map(|c| match c {
             '“' => '「',
             '”' => '」',
@@ -19,129 +52,83 @@ fn normalize_quotes(s: &str) -> String {
             '’' => '』',
             other => other,
         })
+        .collect();
+    // 引號內文照抄原文不轉字形，引文與原編碼批次逐字對齊。
+    let mut out = String::with_capacity(quoted.len());
+    let mut depth = 0usize;
+    let mut plain = String::new();
+    for c in quoted.chars() {
+        match c {
+            '「' | '『' => {
+                if depth == 0 {
+                    out.push_str(&gate(&plain));
+                    plain.clear();
+                }
+                depth += 1;
+                out.push(c);
+            }
+            '」' | '』' => {
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
+            _ if depth > 0 => out.push(c),
+            _ => plain.push(c),
+        }
+    }
+    out.push_str(&gate(&plain));
+    out
+}
+
+fn gate(text: &str) -> String {
+    let mut text = text.to_string();
+    for (from, to) in ILLEGAL_PHRASES {
+        if text.contains(from) {
+            text = text.replace(from, to);
+        }
+    }
+    text.chars()
+        .map(|c| {
+            lookup(tables::S2T_ONE_TO_ONE, c)
+                .or_else(|| lookup(tables::TW_VARIANTS, c))
+                .unwrap_or(c)
+        })
         .collect()
 }
 
-/// s2tw 過度轉換還原。克制與執念在臺灣正體本來就寫克與念，
-/// OpenCC 卻轉成剋制與執唸，干擾也會被轉成幹擾，轉換後還原
-/// 這類通用詞彙，不涉及任何作品專名。相剋與唸書等正確用法
-/// 不受影響，因為還原只認完整的錯誤詞形。禁止義不准被轉成
-/// 不準另由 restore_prohibition 依語境還原。
-fn restore_overconverted(s: String) -> String {
-    let s = s
-        .replace("剋制", "克制")
-        .replace("執唸", "執念")
-        .replace("幹擾", "干擾");
-    restore_generic_phrases(&restore_prohibition(&s))
+/// 純簡體一對多字位置（1-based 字元序）。出現即 LLM 漏轉簡體，
+/// 程式不盲轉，check 標位置退回依語意修正。
+pub fn ambiguous_positions(s: &str) -> Vec<(usize, char)> {
+    s.chars()
+        .enumerate()
+        .filter(|(_, c)| tables::S2T_AMBIGUOUS.contains(*c))
+        .map(|(i, c)| (i + 1, c))
+        .collect()
 }
 
-/// 通用詞組補死，只認通用語文規則，不涉及任何作品專名。
-/// 顏色字加發是髮色寫法，s2tw 詞典只認常見色，紫發、橘發等
-/// 冷門色會誤留發，轉換後依顏色字還原為髮，顏色加色加發
-/// （栗色發、雙色發）同理。發後接動詞詞素者是發作、發熱、
-/// 發酵、發芽、發白等動詞或狀態變化用法，不誤改。出發、發生、
-/// 發現的前字非顏色字，本就不受影響。
-/// 鐵煉指鎖鏈時是鐵鍊的誤字，後接成、製等冶煉語境不誤改。
-/// 短版指弱點時是短板的同音誤字，後接衣物、影音書籍等短版
-/// 修飾對象時是短版的正常用法，不誤改。
-fn restore_generic_phrases(s: &str) -> String {
-    const HAIR_COLORS: &str =
-        "黑白紅橙黃綠青藍紫粉灰棕金銀橘褐栗翠碧朱丹緋蒼雪霜櫻桃彩墨赭黛絳玄皂縞茶咖啡奶酒麻";
-    // 發後接這些字是動詞或狀態變化，不是髮色。
-    const FA_VERB_NEXT: &str = "生現出展動起行布表揮作威難配落揚洩泄明覺掘熱光亮抖顫冷燙汗怒火飆瘋狂傻呆愣懵昏暈愁慌急忙笑叫喊問話誓願財福達言音酵霉黴炎燒育芽酸臭甜苦辣麻痛癢腫脹暗膩睏困倦春情騷浪跡漲跌給往到去來回送射放售賣聲力功勁狠函信電獎薪黑白紅橙黃綠青藍紫粉灰棕金銀";
-    const SHORT_VERSION_WORDS: [&str; 24] = [
-        "外套", "上衣", "洋裝", "西裝", "運動", "牛仔", "連衣", "針織", "影片", "電影", "小說",
-        "故事", "戲劇", "漫畫", "動畫", "音樂", "歌曲", "遊戲", "課程", "報告", "簡報", "版本",
-        "設計", "款式",
-    ];
-    let mut chars: Vec<char> = s.chars().collect();
-    for i in 0..chars.len() {
-        let prev = i.checked_sub(1).map(|p| chars[p]);
-        let next = chars.get(i + 1).copied();
-        match chars[i] {
-            '發' => {
-                let prev2 = i.checked_sub(2).map(|p| chars[p]);
-                let hair = prev.is_some_and(|p| HAIR_COLORS.contains(p))
-                    || (prev == Some('色')
-                        && prev2
-                            .is_some_and(|p| HAIR_COLORS.contains(p) || "雙異雜多".contains(p)));
-                // 「青」多半表示發青，但「青年」是髮色修飾的名詞。
-                let youth = next == Some('青') && chars.get(i + 2) == Some(&'年');
-                if hair && (youth || !next.is_some_and(|n| FA_VERB_NEXT.contains(n))) {
-                    chars[i] = '髮';
-                }
-            }
-            '煉' if prev == Some('鐵') => {
-                if !next.is_some_and(|n| "成製造術法功丹器鋼".contains(n)) {
-                    chars[i] = '鍊';
-                }
-            }
-            '版' if prev == Some('短') => {
-                let next_word: String = chars[i + 1..].iter().take(2).collect();
-                let short_version = next
-                    .is_some_and(|n| "的衣褲裙鞋帽襪袖套裝篇章文劇書髮".contains(n))
-                    || SHORT_VERSION_WORDS.contains(&next_word.as_str());
-                if !short_version {
-                    chars[i] = '板';
-                }
-            }
-            _ => {}
-        }
-    }
-    chars.into_iter().collect()
+/// t2s 比較鍵：繁體字形多對一映回簡體，只供引文比對在記憶體使用，
+/// 不寫回任何存檔。改詞、漏字、換句照樣攔截，鬆的只有同簡多繁選字。
+pub fn t2s_key(s: &str) -> String {
+    s.chars()
+        .map(|c| lookup(tables::T2S_KEY, c).unwrap_or(c))
+        .collect()
 }
 
-/// 禁止義不准還原。簡體准同時對應准許的准與準確的準，s2tw
-/// 把禁止義不准說話轉成不準說話，轉換後依通用語文規則還原
-/// 為不准。準確義不準不動，後接確、時、備者是不準確、不準時、
-/// 不準備，程度副詞後與句末謂語是不準的形容詞用法，感知與
-/// 判斷動詞後是不準的結果補語，例如說不準、瞄不準、猜不準。
-/// 其餘不準後接動詞或受詞者為禁止義，統一為不准。
-fn restore_prohibition(s: &str) -> String {
-    // 結果補語前的感知、判斷與動作動詞，V 不準是準確義。
-    // 校、調等字也是學校、強調等名詞或動詞複合詞的尾字，
-    // 不列入，避免學校不准學生這類禁止義被誤留不準。
-    const COMPLEMENT_VERBS: &str = "說瞄猜看聽打射算測估認讀寫拿摸搞弄唱踢投丟抓找對握斷料";
-    // 程度副詞後的不準是形容詞謂語，例如很不準、太不準。
-    const DEGREE: &str = "很太最更極真好麼頗甚愈越";
-    let mut chars: Vec<char> = s.chars().collect();
-    for i in 0..chars.len().saturating_sub(1) {
-        if chars[i] != '不' || chars[i + 1] != '準' {
-            continue;
-        }
-        let prev = i.checked_sub(1).map(|p| chars[p]);
-        let next = chars.get(i + 2).copied();
-        let accurate = match next {
-            // 不準確、不準時、不準備的準不是禁止義。
-            Some('確' | '時' | '備') => true,
-            // 句末或語氣詞、的之前是不準作謂語或定語的準確義，
-            // 例如這表不準、時間不準了、不準的預測。
-            None => true,
-            Some(c) if "。！？；：，、」』）…了的嗎呢吧啊呀喔哦".contains(c) => {
-                true
-            }
-            _ => prev.is_some_and(|p| DEGREE.contains(p) || COMPLEMENT_VERBS.contains(p)),
-        };
-        if !accurate {
-            chars[i + 1] = '准';
+/// 原書文字系統偵測。純簡體字（ㄧ對一與一對多鍵）對純繁體字計數，
+/// 簡體佔多數判 simplified，否則 traditional。混排書以多數為準。
+pub fn detect_script(text: &str) -> &'static str {
+    let (mut simp, mut trad) = (0usize, 0usize);
+    for c in text.chars() {
+        if lookup(tables::S2T_ONE_TO_ONE, c).is_some() || tables::S2T_AMBIGUOUS.contains(c) {
+            simp += 1;
+        } else if tables::TRAD_ONLY.contains(c) {
+            trad += 1;
         }
     }
-    chars.into_iter().collect()
-}
-
-pub fn clean(s: &str) -> String {
-    if s.is_ascii() {
-        return s.to_owned();
+    if simp > trad {
+        "simplified"
+    } else {
+        "traditional"
     }
-    restore_overconverted(
-        converter::convert(&[normalize_quotes(s)])
-            .unwrap_or_else(|err| {
-                eprintln!("繁簡轉換失敗：{err:#}");
-                std::process::exit(1);
-            })
-            .pop()
-            .unwrap(),
-    )
 }
 
 /// 回報原文與最終選定寫法的差異，避免把經證據還原的專名再次判錯。
@@ -162,9 +149,9 @@ pub fn conversion_diff(input: &str, expected: &str) -> Vec<String> {
         .collect()
 }
 
-/// 文件正規化：OpenCC s2tw 加全半形標點與引號統一。
-/// 產出文件一律經此函數，子代理只管內容，字形與標點由程式保證。
-/// 引號內文與程式碼區塊只做 s2tw，不動標點，引文才能與批次原文逐字對齊。
+/// 文件正規化：四分法字集閘門加全半形標點與引號統一。
+/// 產出文件一律經此函數，子代理只管內容，無歧義字形與標點由程式保證。
+/// 引號內文與程式碼區塊只過閘門，不動標點。
 pub fn normalize(s: &str) -> String {
     let cleaned = clean(s);
     let mut out = String::with_capacity(cleaned.len());
@@ -248,27 +235,14 @@ fn normalize_line(line: &str) -> String {
     out
 }
 
-/// s2tw 轉換並守衛長度不變。座標以 Unicode scalar 計，
-/// 轉換前後 chars().count() 變動即錯誤停止，確保座標 1:1 對齊。
+/// 閘門逐段處理。閘門是逐字一對一映射，長度恆不變，
+/// 座標以 Unicode scalar 計仍 1:1 對齊。
 pub fn clean_checked(s: &str) -> Result<String> {
-    Ok(clean_segments(&[s.to_owned()])?.pop().unwrap())
+    Ok(clean(s))
 }
 
-/// 每章一次傳輸，各段獨立分詞，逐段核對 Unicode 座標。
 pub fn clean_segments(segments: &[String]) -> Result<Vec<String>> {
-    let input: Vec<_> = segments.iter().map(|s| normalize_quotes(s)).collect();
-    let out: Vec<String> = converter::convert(&input)?
-        .into_iter()
-        .map(restore_overconverted)
-        .collect();
-    if out
-        .iter()
-        .zip(segments)
-        .any(|(a, b)| a.chars().count() != b.chars().count())
-    {
-        bail!("s2tw 長度變動，無法安全對齊");
-    }
-    Ok(out)
+    Ok(segments.iter().map(|s| clean(s)).collect())
 }
 
 /// 依編碼名稱解碼 bytes。支援 utf8、utf-8-sig 與 encoding_rs 全部標籤，
@@ -379,160 +353,92 @@ mod tests {
     use super::*;
 
     #[test]
-    fn s2tw_length_guard() {
-        assert_eq!(clean_checked("风起了").unwrap(), "風起了");
-        assert_eq!(clean("“灯”"), "「燈」");
-        assert_eq!(clean("克制冲动，执念很深"), "克制衝動，執念很深");
-        assert_eq!(clean("相克与念书"), "相剋與唸書");
-    }
-
-    #[test]
-    fn taiwan_orthography_and_line_boundaries() {
-        assert_eq!(clean("离开舞台"), "離開舞臺");
-        assert_eq!(
-            clean("白发苍苍，头发很长，发现。"),
-            "白髮蒼蒼，頭髮很長，發現。"
-        );
-        assert_eq!(clean("干净，干部，干杯，干活"), "乾淨，幹部，乾杯，幹活");
-        assert_eq!(clean("铁链，违背，折磨，出征"), "鐵鏈，違背，折磨，出征");
-        assert_eq!(clean("一只猫与这只手"), "一隻貓與這隻手");
-        assert_eq!(clean("风\r\n灯\n😀"), "風\r\n燈\n😀");
-        assert_eq!(clean(""), "");
-    }
-
-    #[test]
-    fn conversion_uses_context_and_is_stable() {
-        for (source, expected) in [
-            (
-                "资金发放，奖金发给他，现金发生短缺。",
-                "資金發放，獎金發給他，現金發生短缺。",
-            ),
-            (
-                "一齣現代劇，一齣名劇，唯一出路。",
-                "一齣現代劇，一齣名劇，唯一出路。",
-            ),
-            (
-                "这只代表，那只说明，这只手。",
-                "這只代表，那只說明，這隻手。",
-            ),
-            (
-                "说不准明天，瞄不准目标，谁都不准说。",
-                "說不準明天，瞄不準目標，誰都不准說。",
-            ),
-            (
-                "😀白发少年与白髮老人\r\n头发很长",
-                "😀白髮少年與白髮老人\r\n頭髮很長",
-            ),
+    fn overlap_words_pass_gate_unchanged() {
+        // 重疊字本身是合法繁體，正確繁體過閘門原樣保留，
+        // 不再被單字表洗成東徵、獲準、亞爾伯裡奇。
+        for word in [
+            "東征",
+            "獲准",
+            "准許",
+            "亞爾伯里奇",
+            "庫里什",
+            "索布列娃",
+            "岩王帝君",
+            "干擾",
+            "不准說話",
+            "不準確",
+            "說不準",
+            "出征",
+            "布告",
+            "皇后",
+            "面對",
+            "只有",
+            "雲朵",
+            "余生",
+            "山谷",
+            "關係",
+            "台灣",
         ] {
-            let out = clean_checked(source).unwrap();
-            assert_eq!(out, expected);
-            assert_eq!(clean(&out), out);
-            assert!(conversion_diff(&out, &clean(&out)).is_empty());
+            assert_eq!(clean(word), word, "{word}");
+            assert!(ambiguous_positions(word).is_empty(), "{word}");
         }
     }
 
     #[test]
-    fn generic_phrase_fixes_do_not_overreach() {
-        // 干擾被 s2tw 過度轉成幹擾，簡繁輸入都還原為干擾。
-        assert_eq!(clean("干扰信号"), "干擾信號");
-        assert_eq!(clean("干擾訊號，幹擾訊號"), "干擾訊號，干擾訊號");
-        // 禁止義不准被轉成不準，依語境還原為不准。
-        assert_eq!(
-            clean("不准说话，他不准离开，学校不准学生迟到，不准许，不准喧哗"),
-            "不准說話，他不准離開，學校不准學生遲到，不准許，不准喧譁"
-        );
-        assert_eq!(clean("不準說話，誰都不準說"), "不准說話，誰都不准說");
-        // 準確義與準備義不準不誤改，正常用法保持原樣。
-        assert_eq!(
-            clean("不准确，不准时，不准备，说不准明天，瞄不准目标，猜不准，这表不准，很不准"),
-            "不準確，不準時，不準備，說不準明天，瞄不準目標，猜不準，這表不準，很不準"
-        );
-        assert_eq!(
-            clean("不準確，不準時，不準備，說不準明天"),
-            "不準確，不準時，不準備，說不準明天"
-        );
-        // 還原後冪等，再轉一次不變。
-        for source in ["干扰信号", "不准说话", "说不准明天", "不准确"] {
-            let once = clean(source);
-            assert_eq!(clean(&once), once);
-        }
+    fn one_to_one_and_variants_auto_convert() {
+        assert_eq!(clean("风起了，灯亮了"), "風起了，燈亮了");
+        assert_eq!(clean("这国铁们说"), "這國鐵們說");
+        assert_eq!(clean("裏面爲着衆人"), "裡面為著眾人");
+        assert_eq!(clean("“灯”"), "「灯」"); // 引號內文照抄不轉
+        // 非法詞組整詞修復。
+        assert_eq!(clean("之后里面干燥"), "之後裡面乾燥");
+        assert_eq!(clean("幹擾剋制執唸"), "干擾克制執念");
+        // 冪等。
+        let once = clean("风起了，裏面干燥");
+        assert_eq!(clean(&once), once);
     }
 
     #[test]
-    fn generic_phrase_fixes_cover_rare_colors_and_homophones() {
-        assert_eq!(
-            clean("紫發青年，橘发青年，臉色發青，嘴唇發紫"),
-            "紫髮青年，橘髮青年，臉色發青，嘴唇發紫"
-        );
-        // 冷門色加發是髮色，簡體輸入與已誤寫的繁體都還原為髮。
-        assert_eq!(
-            clean("紫发少女，橘发少年，粉发，棕发，青发，橙发，褐发，栗发"),
-            "紫髮少女，橘髮少年，粉髮，棕髮，青髮，橙髮，褐髮，栗髮"
-        );
-        assert_eq!(
-            clean("翠发，樱发，彩发，咖啡发少女，亚麻发少女，栗色发少女，双色发少女"),
-            "翠髮，櫻髮，彩髮，咖啡髮少女，亞麻髮少女，栗色髮少女，雙色髮少女"
-        );
-        assert_eq!(
-            clean("紫發少女，橘發披肩，一頭紫發，紫色發少女"),
-            "紫髮少女，橘髮披肩，一頭紫髮，紫色髮少女"
-        );
-        // 正常動詞用法不誤改，出發、發生、發現與顏色字後的發作、發熱、發光都保持原樣。
-        assert_eq!(
-            clean("出发，发生，发现，发展，发出，脸红发热，红色发光，紫色发亮"),
-            "出發，發生，發現，發展，發出，臉紅發熱，紅色發光，紫色發亮"
-        );
-        assert_eq!(
-            clean("酒发酵，桃发芽，天色发暗，资金发放"),
-            "酒發酵，桃發芽，天色發暗，資金發放"
-        );
-        // 鐵煉指鎖鏈時轉鐵鍊，冶煉語境不誤改。
-        assert_eq!(
-            clean("铁炼锁住，粗铁炼，铁炼声，鐵煉纏身"),
-            "鐵鍊鎖住，粗鐵鍊，鐵鍊聲，鐵鍊纏身"
-        );
-        assert_eq!(
-            clean("铁炼成钢，精铁炼制，铁炼术，鐵鏈鎖住"),
-            "鐵煉成鋼，精鐵煉製，鐵煉術，鐵鏈鎖住"
-        );
-        // 短版指弱點時轉短板，短版修飾衣物與影音書籍時不誤改。
-        assert_eq!(
-            clean("短版明显，他的短版，最大短版，木桶短版效应，补短版"),
-            "短板明顯，他的短板，最大短板，木桶短板效應，補短板"
-        );
-        assert_eq!(
-            clean("短版外套，短版影片，短版小说，短版的影片，短版发型"),
-            "短版外套，短版影片，短版小說，短版的影片，短版髮型"
-        );
-        // 還原後冪等，再轉一次不變。
-        for source in [
-            "紫发少女",
-            "脸红发热",
-            "铁炼锁住",
-            "铁炼成钢",
-            "他的短版",
-            "短版外套",
-        ] {
-            let once = clean(source);
-            assert_eq!(clean(&once), once);
-        }
+    fn ambiguous_simplified_blocked_not_washed() {
+        // 一對多簡體字不盲轉，紫发不被洗成紫發，由 check 標位置攔截。
+        assert_eq!(clean("紫发少女"), "紫发少女");
+        assert_eq!(clean("橘发少年"), "橘发少年");
+        assert_eq!(ambiguous_positions("紫发少女"), vec![(2, '发')]);
+        assert_eq!(ambiguous_positions("头发"), vec![(2, '发')]);
+        assert!(ambiguous_positions("紫髮少女，頭髮很長，發現").is_empty());
     }
 
     #[test]
-    fn normalize_simplified_variant_and_punctuation() {
-        // 簡體與異體字轉台灣正體，半形標點在中文語境轉全形。
+    fn t2s_key_is_many_to_one() {
+        assert_eq!(t2s_key("頭髮與發現"), "头发与发现");
+        assert_eq!(t2s_key("亞爾伯里奇"), "亚尔伯里奇");
+        assert_eq!(t2s_key("東征獲准"), "东征获准");
+        // 改詞在 t2s 鍵下仍不同。
+        assert_ne!(t2s_key("他走了"), t2s_key("他跑了"));
+    }
+
+    #[test]
+    fn detect_script_by_majority() {
+        assert_eq!(
+            detect_script("这是一个简体中文的故事，头发很长"),
+            "simplified"
+        );
+        assert_eq!(
+            detect_script("這是一個繁體中文的故事，頭髮很長"),
+            "traditional"
+        );
+        assert_eq!(detect_script("abc123"), "traditional");
+    }
+
+    #[test]
+    fn normalize_variant_and_punctuation() {
         assert_eq!(normalize("风起了,灯亮了!"), "風起了，燈亮了！");
         assert_eq!(normalize("他说:好;走吧?"), "他說：好；走吧？");
-        // 全形英數字轉半形，Ch. 縮寫與小數點不動。
         assert_eq!(normalize("Ｃｈ．１２３"), "Ch．123");
         assert_eq!(normalize("Ch. 5 到了"), "Ch. 5 到了");
         assert_eq!(normalize("比例 1.5 倍"), "比例 1.5 倍");
-        // 直引號轉直角引號，引文內半形標點原樣保留。
         assert_eq!(normalize("他说\"走吧,快\"。"), "他說「走吧,快」。");
-        assert_eq!(normalize("「走吧,快」他說,"), "「走吧,快」他說，");
-        // 程式碼區塊不動標點。
         assert_eq!(normalize("```\na,b\n```\n"), "```\na,b\n```\n");
-        // 冪等：正規化兩次結果相同。
         let once = normalize("风起了,灯亮了!他说\"走\"。");
         assert_eq!(normalize(&once), once);
     }
@@ -542,7 +448,6 @@ mod tests {
         assert_eq!(hanzi_count("陳長生abc123"), 3);
         assert!(scannable("師傅"));
         assert!(!scannable("陳"));
-        assert!(scannable("陳長生"));
     }
 
     #[test]

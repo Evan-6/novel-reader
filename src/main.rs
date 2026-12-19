@@ -505,7 +505,6 @@ fn run(cli: Cli) -> Result<i32> {
 
 fn main() -> ExitCode {
     let result = run(Cli::parse());
-    text::converter::shutdown();
     match result {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {

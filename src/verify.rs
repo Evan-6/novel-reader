@@ -1997,6 +1997,7 @@ mod tests {
             path: String::new(),
             sha: String::new(),
             encoding: String::new(),
+            script: None,
             chapters: Vec::new(),
             batches: Vec::new(),
             ad: None,

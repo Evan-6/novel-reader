@@ -110,7 +110,7 @@ pub struct L1Entries {
     pub delta: Vec<Value>,
 }
 
-/// 單行欄位正規化：s2tw、標點統一、空白壓成一格。換行由程式模板保證，
+/// 單行欄位正規化：四分法閘門、標點統一、空白壓成一格。換行由程式模板保證，
 /// 條目內容不帶版面。
 fn line(value: &str) -> String {
     text::normalize(value)
@@ -163,6 +163,12 @@ fn foreign_tokens(value: &str, batch_text: &str) -> Vec<String> {
 }
 
 fn check_foreign(field: &str, value: &str, batch_text: &str, errors: &mut Vec<String>) {
+    // 一對多簡體字嚴禁盲轉，標位置退回依語意改繁體。
+    for (at, c) in text::ambiguous_positions(value) {
+        errors.push(format!(
+            "{field} 第 {at} 字「{c}」為一對多簡體字，程式不盲轉，請依語意改寫為繁體後重交"
+        ));
+    }
     for token in foreign_tokens(value, batch_text) {
         errors.push(format!(
             "{field} 混入非中文詞條「{token}」，請改寫為中文。本批原文實際出現的專名可保留原拼寫"
@@ -409,8 +415,10 @@ pub fn validate_and_normalize(
     let mut quote_texts: BTreeSet<String> = BTreeSet::new();
     for (idx, quote) in entries.quotes.iter_mut().enumerate() {
         let field = format!("quotes[{}]", idx + 1);
-        // 引文只轉字形不動標點，與批次原文逐字對齊。外層引號由模板加。
-        quote.text = text::clean(quote.text.trim())
+        // 引文照抄原文用詞不改寫不轉字形。外層引號由模板加。
+        quote.text = quote
+            .text
+            .trim()
             .trim_start_matches('「')
             .trim_end_matches('」')
             .trim()
@@ -773,16 +781,16 @@ mod tests {
     fn sample() -> L1Entries {
         serde_json::from_value(json!({
 "batch": 1,
-"title": "风起离别",
+"title": "风起离別",
 "skeleton": "陈长生下山远行（Ch. 1-2）。多年后回故地见空坟离去（Ch. 3）。",
 "breakpoint": "是（Ch. 3：时间跳跃）",
 "motif": "相伴由同行转为独行，靠时间流逝转。",
 "mirror": "陈长生独行对李念生追随。",
-"callback": "回扣 Ch. 1 风起，证明离别早有预兆。",
+"callback": "回扣 Ch. 1 风起，證明离別早有预兆。",
 "quotes": [
 {"text": "风起了，我们走吧。", "chapter": 1, "speaker": "陈长生", "context": "正常", "purpose": "启程"},
 {"text": "长生哥哥，等等我！", "chapter": 2, "speaker": "李念生", "context": "正常", "purpose": "追随"},
-{"text": "只剩一座空坟", "chapter": 3, "speaker": "旁白", "context": "正常", "purpose": "别离"}
+{"text": "只剩一座空坟", "chapter": 3, "speaker": "旁白", "context": "正常", "purpose": "別离"}
 ],
 "exits": [
 {"id": "E002", "name": "李念生", "chapter": 3, "kind": "去向决定", "leave_stage": true}
@@ -791,7 +799,7 @@ mod tests {
 "state": {
 "meta": [{"id": "B001", "text": "测试书"}],
 "active": [{"id": "E001", "text": "陈长生独行"}],
-"threads": [{"id": "F001", "status": "未解", "text": "空坟来历"}]
+"threads": [{"id": "F001", "status": "未解", "text": "空坟来歷"}]
 },
 "delta": [
 {"record_type": "entity", "id": "E001", "name": "陈长生", "aliases": [], "category": "character", "status": "active", "chapter": 1, "note": "独行"}
@@ -825,7 +833,7 @@ mod tests {
         assert!(lines[2].starts_with("- **篇章斷點訊號**：是"), "{slice}");
         assert!(
             slice.contains(
-                "  - 「風起了，我們走吧。」（Ch. 1｜說話者：陳長生｜語境：正常｜用途：啟程）"
+                "  - 「风起了，我们走吧。」（Ch. 1｜說話者：陳長生｜語境：正常｜用途：啓程）"
             ),
             "{slice}"
         );
@@ -834,9 +842,9 @@ mod tests {
             "{slice}"
         );
         assert!(slice.ends_with("- **疑點與反證**：無\n"), "{slice}");
-        // 簡體全數收斂為正體。
+        // 分析欄位一對一簡體收斂，引文照抄原文不轉。
         assert!(
-            !slice.contains('风') && !slice.contains('长') && !slice.contains('离'),
+            lines[1].contains("陳長生") && !lines[1].contains('长'),
             "{slice}"
         );
         let state = render_state(&entries.state);

@@ -28,6 +28,7 @@ fn segment(file: &str, start: usize, end: usize, encoding: &str) -> Result<(Mani
         path: file.to_string(),
         sha,
         encoding,
+        script: Some(text::detect_script(&raw.iter().collect::<String>()).to_string()),
         chapters: Vec::new(),
         batches: Vec::new(),
         ad: None,

@@ -118,11 +118,11 @@ pub fn write(path: &str, data: &str) -> Result<()> {
 /// 文件種類，決定統一寫入時的正規化方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentKind {
-    /// Markdown 產出：s2tw 加標點正規化，引文內文只轉字形。
+    /// Markdown 產出：四分法閘門加標點正規化，引號內文照抄不轉。
     Markdown,
-    /// JSON 文件：字串值 s2tw，結構與鍵名不動，重新排版。
+    /// JSON 文件：字串值過閘門，結構與鍵名不動，重新排版。
     Json,
-    /// JSONL 索引：逐行 JSON 字串值 s2tw，欄位順序照原紀錄。
+    /// JSONL 索引：逐行 JSON 字串值過閘門，欄位順序照原紀錄。
     Jsonl,
     /// 不正規化：進度與交易等程式狀態檔。
     Raw,
@@ -187,16 +187,18 @@ pub fn normalize_document(kind: DocumentKind, data: &str) -> String {
     }
 }
 
-/// JSON 字串值遞迴 s2tw。鍵名是程式契約，不轉換。
+/// JSON 字串值遞迴過閘門。鍵名是程式契約，不轉換。
 fn normalize_value(value: &mut Value) {
     match value {
         Value::String(s) => *s = text::clean(s),
         Value::Array(items) => items.iter_mut().for_each(normalize_value),
         Value::Object(map) => {
-            // 有座標的引文已按完整段落轉換。發布索引與素材包時保留逐字內容。
+            // 引文照抄原文不轉字形。帶座標的索引引文與條目引文
+            // （text 加 chapter 加 speaker）都保留逐字內容。
             let anchored = ["chapter_id", "start", "end"]
                 .iter()
-                .all(|key| map.get(*key).is_some_and(Value::is_u64));
+                .all(|key| map.get(*key).is_some_and(Value::is_u64))
+                || (map.contains_key("chapter") && map.contains_key("speaker"));
             for (key, field) in map {
                 if !anchored || key != "text" {
                     normalize_value(field);
@@ -301,16 +303,35 @@ pub fn body_from(
         let segment = text::char_slice(raw, a, b as usize);
         segments.push(segment);
     }
+    // L0 原編碼：有 script 記錄的書保留原文，閱讀者讀原文以語意
+    // 輸出繁體。舊書無記錄相容退回閘門轉換並提示一次。
+    let bodies = match manifest.script.as_deref() {
+        Some(_) => segments,
+        None => {
+            static HINT: std::sync::Once = std::sync::Once::new();
+            HINT.call_once(|| {
+                eprintln!("提示：manifest 無原書編碼記錄，退回舊行為。重新 preprocess 可記錄編碼並改用原編碼閱讀本")
+            });
+            text::clean_segments(&segments)?
+        }
+    };
     Ok(record
         .spans
         .iter()
-        .zip(text::clean_segments(&segments)?)
+        .zip(bodies)
         .map(|(span, body)| (span[0] as usize, body))
         .collect())
 }
 
-/// 先轉換完整閱讀段落，再依原文座標截取。單獨轉換截斷的詞會失去上下文。
-fn quote_span(raw: &[char], record: &ChapterRecord, a: usize, b: usize) -> Result<String> {
+/// 依原文座標截取引文。有 script 記錄時存原文用詞不改寫，
+/// 舊書退回閘門轉換後的閱讀版文字。
+fn quote_span(
+    raw: &[char],
+    manifest: &Manifest,
+    record: &ChapterRecord,
+    a: usize,
+    b: usize,
+) -> Result<String> {
     check(
         record.start as usize <= a && a < b && b <= record.end as usize && b <= raw.len(),
         "引文座標錯誤",
@@ -333,10 +354,15 @@ fn quote_span(raw: &[char], record: &ChapterRecord, a: usize, b: usize) -> Resul
             )?;
             result.extend(&raw[cursor..start]);
         }
-        let converted = text::clean_checked(&text::char_slice(raw, start, end))?;
+        let segment = text::char_slice(raw, start, end);
+        let segment = if manifest.script.is_some() {
+            segment
+        } else {
+            text::clean_checked(&segment)?
+        };
         let from = a.max(start);
         cursor = end.min(b);
-        result.extend(converted.chars().skip(from - start).take(cursor - from));
+        result.extend(segment.chars().skip(from - start).take(cursor - from));
         if cursor == b {
             break;
         }
@@ -367,11 +393,32 @@ pub fn locate(
         loc.extend(positions.into_iter().map(Some));
         prev = Some(a + segment.chars().count());
     }
-    // 先按閱讀版原字查找，找不到才轉換輸入，避免截斷的「皇后」誤變成「後」。
-    let mut key: Vec<char> = text::compact(quote, 0).0.chars().collect();
-    if !key.is_empty() && !hay.windows(key.len()).any(|w| w == key) {
-        key = text::compact(&text::clean(quote), 0).0.chars().collect();
-    }
+    // 比對分流：繁體書逐字嚴格比對。簡體書雙邊 t2s 比較鍵比對，
+    // 引文繁體書寫可過，改詞漏字換句照樣攔截，轉換只在記憶體。
+    // 舊書無編碼記錄退回 t2s 鍵相容比對。
+    // 彎引號與直角引號視為同一引號字形，不屬改詞。
+    let unquote = |chars: Vec<char>| -> Vec<char> {
+        chars
+            .into_iter()
+            .map(|c| match c {
+                '“' => '「',
+                '”' => '」',
+                '‘' => '『',
+                '’' => '』',
+                other => other,
+            })
+            .collect()
+    };
+    let hay = unquote(hay);
+    let (hay, key): (Vec<char>, Vec<char>) = match manifest.script.as_deref() {
+        Some("traditional") => (hay, unquote(text::compact(quote, 0).0.chars().collect())),
+        _ => (
+            text::t2s_key(&hay.iter().collect::<String>())
+                .chars()
+                .collect(),
+            unquote(text::t2s_key(&text::compact(quote, 0).0).chars().collect()),
+        ),
+    };
     let find = |from: usize| -> Option<usize> {
         if key.is_empty() || hay.len() < key.len() {
             return None;
@@ -398,7 +445,7 @@ pub fn locate(
         chapter_id: chapter as u64,
         start: a as u64,
         end: b as u64,
-        text: quote_span(raw, &manifest.chapters[chapter - 1], a, b)?,
+        text: quote_span(raw, manifest, &manifest.chapters[chapter - 1], a, b)?,
         id: None,
         batch: None,
         speaker: None,
@@ -416,8 +463,8 @@ pub fn validate_quote(raw: &[char], manifest: &Manifest, quote: &QuoteRecord) ->
         .context("引文座標錯誤")?;
     let (a, b) = (quote.start as usize, quote.end as usize);
     check(
-        quote_span(raw, record, a, b)? == quote.text,
-        "引文座標或閱讀版文字錯誤",
+        quote_span(raw, manifest, record, a, b)? == quote.text,
+        "引文座標或引文文字錯誤",
     )
 }
 
@@ -570,6 +617,10 @@ pub struct Manifest {
     pub path: String,
     pub sha: String,
     pub encoding: String,
+    /// 原書文字系統，preprocess 偵測記錄：traditional 或 simplified。
+    /// 舊書目錄無此欄位，None 時相容退回舊行為並印提示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     pub chapters: Vec<ChapterRecord>,
     #[serde(default)]
     pub batches: Vec<BatchRecord>,

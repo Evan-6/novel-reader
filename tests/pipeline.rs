@@ -37,7 +37,7 @@ fn fixture_book() -> tempfile::TempDir {
     for n in 1..=34 {
         let number = if n == 2 { 1 } else { n };
         raw.push_str(&format!(
-            "第{number}章 標題{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\nPS:公告\r\n***\r\n"
+            "第{number}章 标题{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\nPS:公告\r\n***\r\n"
         ));
         if n == 34 {
             raw.push_str("阿明小方阿明小方阿明後文機密\r\n");
@@ -254,7 +254,7 @@ fn force_and_append() {
     let mut raw = std::fs::read_to_string(book.join("raw/a.txt")).unwrap();
     for n in 35..=39 {
         raw.push_str(&format!(
-            "第{n}章 標題{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\n"
+            "第{n}章 标题{n}\r\n　“风 起了……”\r\n灯亮了。😀\r\n回家吧。\r\n天晴了。\r\n"
         ));
     }
     write(&book.join("raw/a.txt"), &raw);
@@ -506,7 +506,7 @@ fn stage_entries(book: &Path, skeleton: &str) {
         "breakpoint": "无",
         "motif": "风由起转为灯亮，靠夜幕转。",
         "mirror": "方明入城对小方等待。",
-        "callback": "回扣 Ch. 1 风起，证明归途已定。",
+        "callback": "回扣 Ch. 1 风起，證明歸途已定。",
         "quotes": [
             {"text": "风起了……", "chapter": 1, "speaker": "旁白", "context": "正常", "purpose": "映照"},
             {"text": "灯亮了。😀", "chapter": 1, "speaker": "旁白", "context": "正常", "purpose": "映照"},
@@ -520,7 +520,7 @@ fn stage_entries(book: &Path, skeleton: &str) {
         },
         "delta": [
             {"record_type": "entity", "id": "E001", "name": "方明", "aliases": ["小方", "阿明"], "category": "character", "status": "active", "chapter": 1, "note": "入城"},
-            {"record_type": "foreshadowing", "id": "F001", "title": "灯", "status": "未解", "chapter": 1, "related_entities": ["E001"], "note": "来历"}
+            {"record_type": "foreshadowing", "id": "F001", "title": "灯", "status": "未解", "chapter": 1, "related_entities": ["E001"], "note": "來歷"}
         ]
     });
     write(
@@ -534,25 +534,28 @@ fn entries_assemble_verify_publish() {
     let dir = fixture_book();
     let book = dir.path();
     run_ok(book, &["preprocess", "raw/a.txt"]);
-    // 簡體條目提交，程式組裝 MD 並正規化，引文逐字比對在正規化後做。
+    // 簡體條目提交，程式組裝 MD 並過閘門，引文照抄原文，簡體書 t2s 比對。
     stage_entries(book, "方明入城（Ch. 1）。风起灯亮，众人回家。");
     let out = run_ok(book, &["entries", "1"]);
     assert!(out.contains("條目已組裝"), "{out}");
     let slice = std::fs::read_to_string(book.join("staging/L1_batch_001.md")).unwrap();
     assert!(slice.starts_with("### [Batch 001 | Ch. 1 - "), "{slice}");
     assert!(slice.contains("| 風起測試]\n"), "{slice}");
-    assert!(slice.contains("  - 「風起了……」"), "{slice}");
+    assert!(slice.contains("  - 「风起了……」"), "{slice}");
     assert!(slice.contains("- **本批退場與去向**：無\n"), "{slice}");
-    assert!(!slice.contains('风'), "{slice}");
+    assert!(slice.contains("風起燈亮"), "{slice}");
     let out = run_ok(book, &["verify", "1", "--selfcheck"]);
     assert!(out.contains("checked"), "{out}");
     run_ok(book, &["verify", "1", "--fix", "--publish"]);
     let accepted =
         std::fs::read_to_string(book.join("accepted/L1_slices/L1_batch_001.md")).unwrap();
     assert!(accepted.contains("風起"), "{accepted}");
-    // 條目檔回寫為正體，組裝產物與條目一致。
+    // 分析欄位回寫為正體，引文欄位照抄原文。
     let entries = std::fs::read_to_string(book.join("staging/L1_batch_001.entries.json")).unwrap();
-    assert!(!entries.contains('风'), "{entries}");
+    assert!(
+        entries.contains("風起測試") && entries.contains("风起了"),
+        "{entries}"
+    );
 }
 
 #[test]
@@ -683,7 +686,7 @@ fn quote_preserves_context_at_word_boundaries() {
     let book = dir.path();
     let raw = "第一章😀\r\n皇后回宫，头发很长。\r\n  风起了。";
     write(&book.join("raw/a.txt"), raw);
-    for expected in ["后回宮", "髮很長", "髮很長。\r\n  風起了"] {
+    for expected in ["后回宫", "发很长", "发很长。\r\n  风起了"] {
         let input = expected.replace("\r\n  ", "");
         let q: serde_json::Value = serde_json::from_str(&run_ok(
             book,
@@ -699,26 +702,27 @@ fn quote_preserves_context_at_word_boundaries() {
 }
 
 #[test]
-fn reading_text_is_converted_once_and_hashed_as_written() {
+fn reading_text_keeps_original_encoding_and_hashed_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let book = dir.path();
     let source = "raw/说明.txt";
     write(
         &book.join(source),
-        "第一章 開始\n获准同赴，资金发放。\n唯一出路。\n",
+        "第一章 开始\n获准同赴，资金发放。\n唯一出路。\n",
     );
     run_ok(book, &["preprocess", source]);
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["path"], source);
+    assert_eq!(manifest["script"], "simplified");
     for (file, key) in [
         ("chapters/ch_0001.txt", "chapters"),
         ("batches/batch_001.txt", "batches"),
     ] {
         use sha2::{Digest, Sha256};
         let data = std::fs::read_to_string(book.join(file)).unwrap();
-        assert!(data.contains("獲准同赴，資金發放。"), "{data}");
+        assert!(data.contains("获准同赴，资金发放。"), "{data}");
         assert_eq!(
             format!("{:x}", Sha256::digest(data.as_bytes())),
             manifest[key][0]["sha"]
@@ -853,4 +857,78 @@ fn detailed_twelve_quotes_pass_verify() {
     // 不帶 --preset，verify 讀快照 detailed，12 則引文通過。
     let out = run_ok(book, &["verify", "1", "--selfcheck"]);
     assert!(out.contains("12 quotes"), "{out}");
+}
+
+#[test]
+fn script_detection_and_quote_comparison_branching() {
+    // 繁體書：preprocess 不預轉，正確繁體原樣，引文逐字嚴格比對。
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    write(
+        &book.join("raw/book.txt"),
+        "第一章 東征\n亞爾伯里奇獲准東征，庫里什與索布列娃同行，岩王帝君准許。\n",
+    );
+    run_ok(book, &["preprocess", "raw/book.txt"]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["script"], "traditional");
+    let batch = std::fs::read_to_string(book.join("batches/batch_001.txt")).unwrap();
+    assert!(batch.contains("亞爾伯里奇獲准東征"), "{batch}");
+    run_ok(
+        book,
+        &["lookup", "quote", "raw/book.txt", "1", "亞爾伯里奇獲准東征"],
+    );
+    // 繁體書改字形即改詞，逐字比對攔截。
+    let denied = run(
+        book,
+        &["lookup", "quote", "raw/book.txt", "1", "亞爾伯裡奇獲准東征"],
+    );
+    assert!(!denied.status.success());
+
+    // 簡體書：閱讀本原編碼，引文繁體書寫過 t2s 比對，改詞攔截。
+    let dir = tempfile::tempdir().unwrap();
+    let book = dir.path();
+    write(
+        &book.join("raw/book.txt"),
+        "第一章 东征\n亚尔伯里奇获准东征，头发很长，这是一个简体故事。\n",
+    );
+    run_ok(book, &["preprocess", "raw/book.txt"]);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["script"], "simplified");
+    let batch = std::fs::read_to_string(book.join("batches/batch_001.txt")).unwrap();
+    assert!(batch.contains("亚尔伯里奇获准东征"), "{batch}");
+    let q: serde_json::Value = serde_json::from_str(&run_ok(
+        book,
+        &[
+            "lookup",
+            "quote",
+            "raw/book.txt",
+            "1",
+            "亞爾伯里奇獲准東征，頭髮很長",
+        ],
+    ))
+    .unwrap();
+    // 存檔引文照抄原文用詞，不被 t2s 污染。
+    assert_eq!(q["text"], "亚尔伯里奇获准东征，头发很长");
+    let denied = run(
+        book,
+        &["lookup", "quote", "raw/book.txt", "1", "亞爾伯里奇獲准西征"],
+    );
+    assert!(!denied.status.success());
+
+    // 舊目錄無 script 記錄：相容退回並印提示，不破壞已跑完的書。
+    let manifest_path = book.join("state/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("script");
+    std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+    let out = run(book, &["stages", "status"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
