@@ -723,7 +723,16 @@ pub fn record_summary_check() -> Result<()> {
     let mut flow = load_flow().unwrap_or_else(|| SummaryFlow::new(SummaryStep::Check));
     flow.check_digest = file_digest(summary::SUMMARY);
     flow.plan_digest = file_digest(summary::PLAN);
+    let completed_at = now_unix();
+    flow.history.retain(|r| r.step != SummaryStep::Check.name());
+    flow.history.push(StepRecord {
+        step: SummaryStep::Check.name().to_string(),
+        started_at: flow.step_started_at,
+        completed_at,
+        digest: flow.check_digest.clone(),
+    });
     flow.step = SummaryStep::Done.name().to_string();
+    flow.step_started_at = completed_at;
     flow.save()
 }
 

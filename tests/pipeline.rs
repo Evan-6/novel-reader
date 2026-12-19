@@ -1169,6 +1169,12 @@ fn orchestrate_drive_and_status() {
     assert_eq!(status["phase"], "post_summary");
     assert_eq!(status["step"], "done");
     assert_eq!(status["wake"], false);
+    let history = status["history"].as_array().unwrap();
+    assert!(history.iter().any(|r| r["step"] == "check"), "{history:?}");
+    assert!(
+        history.iter().any(|r| r["step"] == "assemble"),
+        "{history:?}"
+    );
 
     // 舊版狀態檔相容：只留 version 1 欄位，status 仍可判定，
     // 時間以產物 mtime 推斷不報錯。check_digest 缺失退回
