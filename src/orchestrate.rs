@@ -946,12 +946,14 @@ pub fn drive(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<i32> {
                 last_step = step;
             }
             Ok(status) => {
-                // check 不合格等非零狀態，錯誤已印在上方。
+                // assemble 或 check 不合格等非零狀態，錯誤已印在上方。
                 // 下一步是派寫手修訂，brief 指向本次輸出。
                 let repair = summary_action(
                     SummaryStep::Check,
                     &gather_evidence(),
-                    Some("check 不合格，錯誤明細見本次 drive 輸出 JSON 之前的 check 報告"),
+                    Some(&format!(
+                        "{step} 不合格，錯誤明細見本次 drive 輸出 JSON 之前的驗證報告"
+                    )),
                 );
                 let _ = status;
                 break (repair, false);

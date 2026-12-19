@@ -88,9 +88,21 @@ fn gate(text: &str) -> String {
     }
     text.chars()
         .map(|c| {
-            lookup(tables::S2T_ONE_TO_ONE, c)
-                .or_else(|| lookup(tables::TW_VARIANTS, c))
-                .unwrap_or(c)
+            // 簡轉繁與台灣異體統一迭代到固定點，保證冪等。
+            // 秘與群在 S2T 映為祕與羣，TW 異體表再映回秘與群；
+            // 幺經 TW 映為么，S2T 再映為麼。只套一層會讓
+            // normalize 與 validate 的 clean 不一致，把程式
+            // 自己產出的字判為轉換殘留。
+            let mut current = c;
+            for _ in 0..4 {
+                let converted = lookup(tables::S2T_ONE_TO_ONE, current).unwrap_or(current);
+                let unified = lookup(tables::TW_VARIANTS, converted).unwrap_or(converted);
+                if unified == current {
+                    break;
+                }
+                current = unified;
+            }
+            current
         })
         .collect()
 }
@@ -351,6 +363,23 @@ pub fn char_slice(chars: &[char], start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_is_idempotent_over_all_table_chars() {
+        // 閘門必須冪等，否則 normalize 後 validate 再 clean
+        // 會把程式自己產出的字判為轉換殘留。秘、群即此例。
+        assert_eq!(clean("秘密"), "秘密");
+        assert_eq!(clean("羣眾"), "群眾");
+        let mut chars: Vec<char> = Vec::new();
+        for (from, to) in tables::S2T_ONE_TO_ONE.iter().chain(tables::TW_VARIANTS) {
+            chars.push(*from);
+            chars.push(*to);
+        }
+        for c in chars {
+            let once = clean(&c.to_string());
+            assert_eq!(clean(&once), once, "閘門非冪等：{c}");
+        }
+    }
 
     #[test]
     fn overlap_words_pass_gate_unchanged() {

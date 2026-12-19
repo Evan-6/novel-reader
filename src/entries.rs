@@ -833,7 +833,7 @@ mod tests {
         assert!(lines[2].starts_with("- **篇章斷點訊號**：是"), "{slice}");
         assert!(
             slice.contains(
-                "  - 「风起了，我们走吧。」（Ch. 1｜說話者：陳長生｜語境：正常｜用途：啓程）"
+                "  - 「风起了，我们走吧。」（Ch. 1｜說話者：陳長生｜語境：正常｜用途：啟程）"
             ),
             "{slice}"
         );
