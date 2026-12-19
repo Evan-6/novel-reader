@@ -932,3 +932,117 @@ fn script_detection_and_quote_comparison_branching() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn summary_flow_state_machine() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(
+        book,
+        &[
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+            "--material-ratio",
+            "0.9",
+            "preprocess",
+            "raw/a.txt",
+            "--limit",
+            "20",
+        ],
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["batches"].as_array().unwrap().len(), 1);
+    let b1 = &manifest["batches"][0];
+    stage_batch(
+        book,
+        1,
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+
+    // L1 全驗收後 orchestrate 先派摘要 plan，程式執行。
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary plan\""), "{out}");
+    assert!(out.contains("\"executor\": \"program\""), "{out}");
+    run_ok(book, &["summary", "plan"]);
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary material\""), "{out}");
+    run_ok(book, &["summary", "material"]);
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary draft\""), "{out}");
+    assert!(out.contains("\"executor\": \"subagent\""), "{out}");
+
+    // 寫手交分段檔後下一步是獨立審核，不得跳步 assemble。
+    let plan: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
+    )
+    .unwrap();
+    for segment in plan["segments"].as_array().unwrap() {
+        let n = segment["segment"].as_u64().unwrap();
+        let start = segment["start"].as_u64().unwrap();
+        let words = segment["target_words"].as_u64().unwrap() as usize;
+        write(
+            &book.join(format!("staging/summary_segments/segment_{n:03}.md")),
+            &format!("{}（Ch. {start}）。\n", "字".repeat(words)),
+        );
+    }
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary review\""), "{out}");
+    // 憑證未落盤 assemble 照舊被擋。
+    let out = run(book, &["summary", "assemble"]);
+    assert!(!out.status.success());
+
+    write(
+        &book.join("staging/summary_review_points.md"),
+        "# 修訂點\n無修訂點。\n",
+    );
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary respond\""), "{out}");
+    write(
+        &book.join("staging/summary_writer_response.md"),
+        "# 回應\n無修訂點，無須修訂。\n",
+    );
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary recheck\""), "{out}");
+
+    // 狀態檔被改成 assemble 但憑證缺失，退回 recheck 不跳步。
+    let flow = std::fs::read_to_string(book.join("staging/summary_flow.json")).unwrap();
+    std::fs::write(
+        book.join("staging/summary_flow.json"),
+        flow.replace("\"recheck\"", "\"assemble\""),
+    )
+    .unwrap();
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary recheck\""), "{out}");
+
+    write(
+        &book.join("staging/summary_review.md"),
+        "# 摘要獨立審核憑證\n- 審核者：獨立審核子代理（非寫手）\n- 定案狀態：定案\n## 獨立審核意見\n逐段複核完成，無修訂點。\n## L1 衝突\n無\n## 定案說明\n辯論共識無修訂，待 assemble 與 check。\n",
+    );
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary assemble\""), "{out}");
+    assert!(out.contains("\"executor\": \"program\""), "{out}");
+    run_ok(book, &["summary", "assemble"]);
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary check\""), "{out}");
+    run_ok(book, &["summary", "check"]);
+    // check 通過後摘要完成，調度離開摘要階段。
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(!out.contains("summary"), "{out}");
+
+    // 刪狀態檔模擬協調者換人，由磁碟證據重建到 check，
+    // 重跑 check 後再次完成，不需重跑辯論。
+    std::fs::remove_file(book.join("staging/summary_flow.json")).unwrap();
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(out.contains("\"action\": \"summary check\""), "{out}");
+    run_ok(book, &["summary", "check"]);
+    let out = run_ok(book, &["orchestrate"]);
+    assert!(!out.contains("summary"), "{out}");
+}

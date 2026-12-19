@@ -457,12 +457,17 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Summary { command } => match command {
             SummaryCommand::Plan => {
                 summary::plan(&cfg)?;
+                orchestrate::record_summary_plan()?;
             }
             SummaryCommand::Check { file, plan, fix } => {
                 if fix {
                     return summary::fix_summary(&cfg, &file, &plan);
                 }
-                return summary::check_summary(&cfg, &file, &plan);
+                let status = summary::check_summary(&cfg, &file, &plan)?;
+                if status == 0 && file == summary::SUMMARY {
+                    orchestrate::record_summary_check()?;
+                }
+                return Ok(status);
             }
             SummaryCommand::Material { plan, out } => {
                 // 舊書直接重做摘要時，也要套用新版寫手與審核規則。

@@ -2,14 +2,23 @@
 //! 外部 runner 只需迴圈呼叫 next_action，依輸出派子代理或執行命令。
 //! verify 失敗時把錯誤訊息以 failed 傳回，下一步會是 L1 repair。
 //! manifest 與 progress 經 schema 強型別契約讀取，Value 只保留在 action 輸出組裝。
+//!
+//! 摘要尾段同樣由狀態機調度，不靠協調者記憶流程。狀態落盤
+//! staging/summary_flow.json，每步完成以檔案證據判定，協調者
+//! 重啟或換人後呼叫 orchestrate 即可由磁碟重建下一步。舊書
+//! 目錄無狀態檔時由既有產物推斷。協調者只派工，流程以
+//! orchestrate 輸出為準，不自行跳步或補流程。
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::config::ResolvedConfig;
-use crate::schema::{self, BatchStatus};
+use crate::schema::{self, BatchStatus, SummaryPlan};
 use crate::stages;
+use crate::summary;
 
 fn action(
     name: &str,
@@ -19,8 +28,16 @@ fn action(
     commands: Value,
     brief: &str,
 ) -> Value {
+    // executor 區分派子代理與程式直接執行，調度者照做不猜。
+    let executor = match name {
+        "L1 read" | "L1 repair" | "L1.5 window" | "L2 read" => "subagent",
+        "blocked" => "coordinator",
+        "done" => "none",
+        _ => "program",
+    };
     json!({
         "action": name,
+        "executor": executor,
         "params": params,
         "read": read,
         "write": write,
@@ -116,6 +133,11 @@ fn decide(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<Value> {
             json!([]),
             brief,
         ));
+    }
+
+    // L1 全驗收後先走摘要尾段狀態機，done 才進 L1.5。
+    if let Some(value) = summary_next(failed)? {
+        return Ok(value);
     }
 
     let window_end = progress.window_end();
@@ -222,6 +244,497 @@ fn decide(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<Value> {
         json!([]),
         "狀態無法自動判斷下一步，請檢查 progress.json 的 arcs、L2 與 window_end。",
     ))
+}
+
+// ---- 摘要尾段調度狀態機 ----
+
+pub const SUMMARY_FLOW: &str = "staging/summary_flow.json";
+const REVIEW_POINTS: &str = "staging/summary_review_points.md";
+const WRITER_RESPONSE: &str = "staging/summary_writer_response.md";
+const MATERIAL_DIR: &str = "staging/summary_material";
+const SEGMENTS_DIR: &str = "staging/summary_segments";
+
+/// 摘要流程步驟，順序即推進順序，不跳步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SummaryStep {
+    Plan,
+    Material,
+    Draft,
+    ReviewPoints,
+    WriterResponse,
+    Recheck,
+    Credential,
+    Assemble,
+    Check,
+    Done,
+}
+
+impl SummaryStep {
+    const ALL: [SummaryStep; 10] = [
+        SummaryStep::Plan,
+        SummaryStep::Material,
+        SummaryStep::Draft,
+        SummaryStep::ReviewPoints,
+        SummaryStep::WriterResponse,
+        SummaryStep::Recheck,
+        SummaryStep::Credential,
+        SummaryStep::Assemble,
+        SummaryStep::Check,
+        SummaryStep::Done,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            SummaryStep::Plan => "plan",
+            SummaryStep::Material => "material",
+            SummaryStep::Draft => "draft",
+            SummaryStep::ReviewPoints => "review_points",
+            SummaryStep::WriterResponse => "writer_response",
+            SummaryStep::Recheck => "recheck",
+            SummaryStep::Credential => "credential",
+            SummaryStep::Assemble => "assemble",
+            SummaryStep::Check => "check",
+            SummaryStep::Done => "done",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<SummaryStep> {
+        SummaryStep::ALL.iter().copied().find(|s| s.name() == name)
+    }
+
+    fn next(self) -> SummaryStep {
+        let i = SummaryStep::ALL
+            .iter()
+            .position(|s| *s == self)
+            .unwrap_or(9);
+        SummaryStep::ALL[(i + 1).min(9)]
+    }
+}
+
+/// 落盤的流程狀態。step 是下一步待做步驟，plan_digest 鎖定
+/// 本輪 plan，plan 變更即重置。fresh 表示本輪產物須新於
+/// plan，舊輪殘留檔案不算完成。locked_ok 表示連載追加時
+/// 未標 rewrite 的舊分段可沿用。check_digest 記錄 check
+/// 通過當下的交付摘要雜湊，摘要被改動即失效重驗。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SummaryFlow {
+    #[serde(default = "flow_version")]
+    version: u32,
+    step: String,
+    #[serde(default)]
+    plan_digest: String,
+    #[serde(default)]
+    check_digest: String,
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    locked_ok: bool,
+}
+
+fn flow_version() -> u32 {
+    1
+}
+
+impl SummaryFlow {
+    fn new(step: SummaryStep) -> SummaryFlow {
+        SummaryFlow {
+            version: 1,
+            step: step.name().to_string(),
+            plan_digest: String::new(),
+            check_digest: String::new(),
+            fresh: false,
+            locked_ok: false,
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        schema::write(SUMMARY_FLOW, &schema::dump_typed(self))
+    }
+}
+
+fn load_flow() -> Option<SummaryFlow> {
+    schema::load_typed::<SummaryFlow>(SUMMARY_FLOW).ok()
+}
+
+fn file_digest(path: &str) -> String {
+    std::fs::read(path)
+        .map(|bytes| schema::digest(&bytes))
+        .unwrap_or_default()
+}
+
+fn mtime(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn nonempty(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// 磁碟證據快照。每步完成與否只看產物，不看協調者自報。
+struct SummaryEvidence {
+    plan: Option<SummaryPlan>,
+    plan_digest: String,
+    material_complete: bool,
+    draft_complete: bool,
+    points: bool,
+    response: bool,
+    credential_exists: bool,
+    credential_issues: Vec<String>,
+    summary_exists: bool,
+    summary_fresh: bool,
+    // fresh 模式下各產物是否新於其前置產物
+    material_fresh: bool,
+    draft_fresh: bool,
+    points_fresh: bool,
+    response_fresh: bool,
+    credential_fresh: bool,
+}
+
+fn segment_files(plan: &SummaryPlan, dir: &str) -> Vec<String> {
+    plan.segments
+        .iter()
+        .map(|s| format!("{dir}/segment_{:03}.md", s.segment))
+        .collect()
+}
+
+fn gather_evidence() -> SummaryEvidence {
+    let plan = schema::load_typed::<SummaryPlan>(summary::PLAN)
+        .ok()
+        .filter(|p| !p.segments.is_empty());
+    let plan_digest = file_digest(summary::PLAN);
+    let plan_mtime = mtime(summary::PLAN);
+    let (mut material_complete, mut draft_complete) = (false, false);
+    let (mut material_fresh, mut draft_fresh) = (false, false);
+    if let Some(plan) = &plan {
+        let materials = segment_files(plan, MATERIAL_DIR);
+        let segments = segment_files(plan, SEGMENTS_DIR);
+        material_complete = materials.iter().all(|p| nonempty(p));
+        draft_complete = segments.iter().all(|p| nonempty(p));
+        material_fresh = material_complete
+            && plan_mtime
+                .is_some_and(|t| materials.iter().all(|p| mtime(p).is_some_and(|m| m >= t)));
+        let material_latest = materials.iter().filter_map(|p| mtime(p)).max();
+        draft_fresh = draft_complete
+            && material_latest.is_some_and(|t| {
+                plan.segments.iter().zip(&segments).all(|(seg, path)| {
+                    // 連載追加鎖定段不需重寫，rewrite 段必須新於素材包。
+                    !seg.rewrite || mtime(path).is_some_and(|m| m >= t)
+                })
+            });
+    }
+    let credential_exists = nonempty(summary::REVIEW_CREDENTIAL);
+    let credential_issues = if credential_exists {
+        schema::read(summary::REVIEW_CREDENTIAL)
+            .map(|c| summary::review_credential_issues(&c))
+            .unwrap_or_else(|e| vec![e.to_string()])
+    } else {
+        vec![format!("缺審核憑證檔 {}", summary::REVIEW_CREDENTIAL)]
+    };
+    let summary_exists = nonempty(summary::SUMMARY);
+    let summary_fresh = summary_exists
+        && mtime(summary::REVIEW_CREDENTIAL)
+            .is_none_or(|t| mtime(summary::SUMMARY).is_some_and(|m| m >= t));
+    let seg_latest = plan.as_ref().and_then(|plan| {
+        segment_files(plan, SEGMENTS_DIR)
+            .iter()
+            .filter_map(|p| mtime(p))
+            .max()
+    });
+    SummaryEvidence {
+        plan,
+        plan_digest,
+        material_complete,
+        draft_complete,
+        points: nonempty(REVIEW_POINTS),
+        response: nonempty(WRITER_RESPONSE),
+        credential_exists,
+        credential_issues,
+        summary_exists,
+        summary_fresh,
+        material_fresh,
+        draft_fresh,
+        points_fresh: nonempty(REVIEW_POINTS)
+            && seg_latest.is_some_and(|t| mtime(REVIEW_POINTS).is_some_and(|m| m >= t)),
+        response_fresh: nonempty(WRITER_RESPONSE)
+            && mtime(REVIEW_POINTS).is_some_and(|t| mtime(WRITER_RESPONSE).is_some_and(|m| m >= t)),
+        credential_fresh: credential_exists
+            && mtime(WRITER_RESPONSE)
+                .is_some_and(|t| mtime(summary::REVIEW_CREDENTIAL).is_some_and(|m| m >= t)),
+    }
+}
+
+impl SummaryEvidence {
+    /// 該步產物是否存在。fresh 為真時另要求產物新於前置，
+    /// 舊輪殘留不算本輪完成。locked_ok 放寬鎖定分段的新鮮度，
+    /// 但審核辯論產物仍須本輪新產。
+    fn complete(&self, step: SummaryStep, flow: &SummaryFlow) -> bool {
+        let fresh = flow.fresh;
+        match step {
+            SummaryStep::Plan => self.plan.is_some(),
+            SummaryStep::Material => self.material_complete && (!fresh || self.material_fresh),
+            SummaryStep::Draft => {
+                self.draft_complete
+                    && (!fresh || self.draft_fresh || flow.locked_ok && self.draft_complete)
+            }
+            SummaryStep::ReviewPoints => self.points && (!fresh || self.points_fresh),
+            SummaryStep::WriterResponse => self.response && (!fresh || self.response_fresh),
+            SummaryStep::Recheck => self.credential_exists && (!fresh || self.credential_fresh),
+            SummaryStep::Credential => self.credential_issues.is_empty(),
+            SummaryStep::Assemble => self.summary_exists && self.summary_fresh,
+            SummaryStep::Check => {
+                self.summary_exists
+                    && !flow.check_digest.is_empty()
+                    && flow.check_digest == file_digest(summary::SUMMARY)
+            }
+            SummaryStep::Done => true,
+        }
+    }
+}
+
+/// 由證據推斷目前步驟。狀態檔存在時以記錄步驟為準，但前置
+/// 產物缺失時退回最早缺漏步，不跳步。無狀態檔的舊目錄由
+/// 既有產物推斷。推進後落盤，換人接續不靠記憶。
+fn summary_flow_state() -> Result<(SummaryStep, SummaryFlow, SummaryEvidence)> {
+    let ev = gather_evidence();
+    let recorded = load_flow();
+    let mut flow = match recorded {
+        Some(flow) if !flow.plan_digest.is_empty() && flow.plan_digest != ev.plan_digest => {
+            // plan 已變更，舊輪產物不算本輪完成。上一輪已 done
+            // 視為連載追加，鎖定分段可沿用，辯論須重跑。
+            let locked_ok = flow.step == SummaryStep::Done.name();
+            SummaryFlow {
+                step: if ev.plan.is_some() {
+                    SummaryStep::Material.name().to_string()
+                } else {
+                    SummaryStep::Plan.name().to_string()
+                },
+                plan_digest: ev.plan_digest.clone(),
+                fresh: true,
+                locked_ok,
+                ..SummaryFlow::new(SummaryStep::Plan)
+            }
+        }
+        Some(flow) => flow,
+        None => {
+            // 舊目錄推斷。無 plan 但已有交付摘要視為舊版完成，
+            // 不擋後續階段。缺憑證的舊目錄停在 recheck 補憑證。
+            let mut flow = SummaryFlow::new(SummaryStep::Plan);
+            flow.plan_digest = ev.plan_digest.clone();
+            if ev.plan.is_none() && ev.summary_exists {
+                flow.step = SummaryStep::Done.name().to_string();
+            }
+            flow
+        }
+    };
+    if flow.plan_digest.is_empty() {
+        flow.plan_digest = ev.plan_digest.clone();
+    }
+    let mut step = SummaryStep::from_name(&flow.step).unwrap_or(SummaryStep::Plan);
+    // 防跳步：記錄步驟之前有產物缺失，退回最早缺漏步。
+    // 新鮮度只在推進時檢查，退回判定看產物存在即可，
+    // 寫手修訂使分段新於修訂點不構成退回理由。
+    let existence = SummaryFlow {
+        fresh: false,
+        ..flow.clone()
+    };
+    for prior in SummaryStep::ALL {
+        if prior >= step {
+            break;
+        }
+        if !ev.complete(prior, &existence) {
+            step = prior;
+            break;
+        }
+    }
+    // 推進：證據齊全的步驟自動越過。
+    while step != SummaryStep::Done && ev.complete(step, &flow) {
+        step = step.next();
+    }
+    flow.step = step.name().to_string();
+    flow.save()?;
+    Ok((step, flow, ev))
+}
+
+/// summary plan 完成後記錄。plan 指紋變更由狀態機下次呼叫
+/// 時重置，plan 指令本身只落盤指紋與下一步。
+pub fn record_summary_plan() -> Result<()> {
+    let digest = file_digest(summary::PLAN);
+    let prior = load_flow();
+    let locked_ok = prior
+        .as_ref()
+        .is_some_and(|f| f.step == SummaryStep::Done.name());
+    let changed = prior
+        .as_ref()
+        .is_some_and(|f| !f.plan_digest.is_empty() && f.plan_digest != digest);
+    let mut flow = prior.unwrap_or_else(|| SummaryFlow::new(SummaryStep::Material));
+    if changed || flow.step == SummaryStep::Plan.name() {
+        flow.step = SummaryStep::Material.name().to_string();
+        flow.fresh = true;
+        flow.locked_ok = locked_ok;
+        flow.check_digest.clear();
+    }
+    flow.plan_digest = digest;
+    flow.save()
+}
+
+/// summary check 通過後記錄交付摘要雜湊，狀態機據此判定
+/// done。摘要之後被改動，雜湊不符自動退回 check 步。
+pub fn record_summary_check() -> Result<()> {
+    let mut flow = load_flow().unwrap_or_else(|| SummaryFlow::new(SummaryStep::Check));
+    flow.check_digest = file_digest(summary::SUMMARY);
+    flow.plan_digest = file_digest(summary::PLAN);
+    flow.step = SummaryStep::Done.name().to_string();
+    flow.save()
+}
+
+fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>) -> Value {
+    let segments = ev.plan.as_ref().map_or(0, |p| p.segments.len());
+    let params = json!({"step": step.name(), "segments": segments});
+    let mut value = match step {
+        SummaryStep::Plan => action(
+            "summary plan",
+            params,
+            json!(["accepted/L1_slices/"]),
+            json!([summary::PLAN, SUMMARY_FLOW]),
+            json!(["novel-reader summary plan"]),
+            "程式執行。依書級快照密度產出分段計畫，密度不在此步調整。",
+        ),
+        SummaryStep::Material => action(
+            "summary material",
+            params,
+            json!([summary::PLAN]),
+            json!([format!("{MATERIAL_DIR}/")]),
+            json!(["novel-reader summary material"]),
+            "程式執行。產出分段素材包，寫手與審核者之後只讀素材包。",
+        ),
+        SummaryStep::Draft => action(
+            "summary draft",
+            params,
+            json!([format!("{MATERIAL_DIR}/"), "prompts/summary.md"]),
+            json!([format!("{SEGMENTS_DIR}/")]),
+            json!([]),
+            "派一名摘要寫手子代理。只讀分段素材包與 prompts/summary.md，逐段寫入 staging/summary_segments/segment_NNN.md，每句句末章號引註。寫手不讀原文、切片與 index。完成後調度者再呼叫 orchestrate，不自行決定下一步。",
+        ),
+        SummaryStep::ReviewPoints => action(
+            "summary review",
+            params,
+            json!([
+                format!("{SEGMENTS_DIR}/"),
+                format!("{MATERIAL_DIR}/"),
+                "prompts/summary_review.md"
+            ]),
+            json!([REVIEW_POINTS]),
+            json!([]),
+            "派一名獨立審核子代理，必須與寫手不同。只讀分段檔、素材包與 prompts/summary_review.md，結構化修訂點寫入 staging/summary_review_points.md，不直接改分段檔。電報腔列修訂點要求整段重排。無修訂點也須落檔明寫。完成後再呼叫 orchestrate。",
+        ),
+        SummaryStep::WriterResponse => action(
+            "summary respond",
+            params,
+            json!([
+                REVIEW_POINTS,
+                format!("{MATERIAL_DIR}/"),
+                "prompts/summary.md"
+            ]),
+            json!([format!("{SEGMENTS_DIR}/"), WRITER_RESPONSE]),
+            json!([]),
+            "派原寫手子代理逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。逐點處置寫入 staging/summary_writer_response.md。完成後再呼叫 orchestrate。",
+        ),
+        SummaryStep::Recheck => action(
+            "summary recheck",
+            params,
+            json!([
+                REVIEW_POINTS,
+                WRITER_RESPONSE,
+                format!("{SEGMENTS_DIR}/"),
+                format!("{MATERIAL_DIR}/"),
+                "prompts/summary_review.md"
+            ]),
+            json!([summary::REVIEW_CREDENTIAL]),
+            json!([]),
+            "派原獨立審核子代理複核修訂是否落實，分歧依素材證據裁決。定案後落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填。完成後再呼叫 orchestrate。",
+        ),
+        SummaryStep::Credential => action(
+            "summary credential",
+            params,
+            json!([summary::REVIEW_CREDENTIAL]),
+            json!([summary::REVIEW_CREDENTIAL]),
+            json!([]),
+            &format!(
+                "派獨立審核子代理修正憑證。現行憑證不合格：{}。修正後再呼叫 orchestrate，憑證未合格前 assemble 照舊被程式擋下。",
+                ev.credential_issues.join("；")
+            ),
+        ),
+        SummaryStep::Assemble => action(
+            "summary assemble",
+            params,
+            json!([
+                summary::PLAN,
+                format!("{SEGMENTS_DIR}/"),
+                summary::REVIEW_CREDENTIAL
+            ]),
+            json!([summary::SUMMARY, "accepted/summary.citations.json"]),
+            json!(["novel-reader summary assemble"]),
+            "程式執行。憑證已定案，組裝交付摘要與引註對照表。失敗時把錯誤以 orchestrate --failed 傳回，不手改交付版。",
+        ),
+        SummaryStep::Check => {
+            if let Some(failed) = failed.filter(|t| !t.is_empty()) {
+                action(
+                    "summary repair",
+                    params,
+                    json!([format!("{SEGMENTS_DIR}/"), format!("{MATERIAL_DIR}/")]),
+                    json!([format!("{SEGMENTS_DIR}/")]),
+                    json!([
+                        "novel-reader summary assemble",
+                        "novel-reader summary check"
+                    ]),
+                    &format!(
+                        "派寫手子代理依 check 錯誤整段重排修訂分段檔，錯誤如下：{failed}。修完依序重跑 assemble 與 check，再呼叫 orchestrate。"
+                    ),
+                )
+            } else {
+                action(
+                    "summary check",
+                    params,
+                    json!([summary::SUMMARY, summary::PLAN]),
+                    json!([SUMMARY_FLOW]),
+                    json!(["novel-reader summary check"]),
+                    "程式執行。check 通過後狀態機記錄交付摘要雜湊並判定完成。失敗時把錯誤以 orchestrate --failed 傳回。",
+                )
+            }
+        }
+        SummaryStep::Done => action(
+            "summary done",
+            params,
+            json!([summary::SUMMARY]),
+            json!([]),
+            json!([]),
+            "摘要已組裝且 check 通過，進入後續階段。",
+        ),
+    };
+    // 摘要動作的 executor 以步驟為準，覆寫 action() 的預設推導。
+    value["executor"] = json!(match step {
+        SummaryStep::Draft
+        | SummaryStep::ReviewPoints
+        | SummaryStep::WriterResponse
+        | SummaryStep::Recheck
+        | SummaryStep::Credential => "subagent",
+        SummaryStep::Done => "none",
+        _ => "program",
+    });
+    if step == SummaryStep::Check && failed.is_some_and(|t| !t.is_empty()) {
+        value["executor"] = json!("subagent");
+    }
+    value
+}
+
+/// L1 全驗收後先走摘要狀態機，done 才進 L1.5 之後階段。
+/// 回傳 None 表示摘要完成，調度繼續既有階段判定。
+fn summary_next(failed: Option<&str>) -> Result<Option<Value>> {
+    let (step, _flow, ev) = summary_flow_state()?;
+    if step == SummaryStep::Done {
+        return Ok(None);
+    }
+    Ok(Some(summary_action(step, &ev, failed)))
 }
 
 #[cfg(test)]

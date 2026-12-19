@@ -1984,7 +1984,7 @@ fn validate(
 /// 審核憑證格式檢查。憑證是獨立審核實際發生過的落檔證據，
 /// 不是寫手自填的放行單，須同時有審核者獨立聲明、獨立
 /// 審核意見段落與定案狀態標記。回傳缺漏清單，空清單合格。
-fn review_credential_issues(content: &str) -> Vec<String> {
+pub(crate) fn review_credential_issues(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
     let reviewer_declared = content.lines().any(|line| {
         let line = line.trim().trim_start_matches(['-', '*']).trim();

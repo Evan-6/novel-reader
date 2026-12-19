@@ -51,13 +51,10 @@ novel-reader verify 1 --repair --publish
 L1 驗收後可產摘要，逐段依可用素材量封頂。
 
 ```bash
-novel-reader summary plan
-novel-reader summary material
-# 依 prompts/summary.md 專用摘要 skill 逐段寫入 staging/summary_segments/
-# 另一名審核子代理依 prompts/summary_review.md 輸出結構化修訂點，寫手辯論後整段重排
-# 定案後審核者落檔 staging/summary_review.md 憑證，缺憑證或缺定案標記 assemble 報錯不產交付版
-novel-reader summary assemble
-novel-reader summary check --fix
+novel-reader orchestrate
+# 摘要尾段由狀態機調度，照輸出 executor 派子代理或跑程式命令
+# plan、material、assemble、check 由程式執行，draft、review、respond、recheck 派子代理
+# 每步完成後再呼叫 orchestrate 取下一步，不自行跳步，狀態落盤 staging/summary_flow.json
 ```
 
 ### 如何讀字數計畫
