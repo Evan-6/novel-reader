@@ -201,6 +201,20 @@ impl Evidence {
             .filter(move |s| s.within(segment))
     }
 
+    /// 段末以前全部實體紀錄的名稱、別名與備註文本，供專名
+    /// 變體頻率判定。切片骨架多用簡稱，全稱與歷時稱號的
+    /// 出現證據主要在 index 歷史紀錄，稱號更替後新稱持續
+    /// 出現在後續紀錄，少數異體只偶爾出現一次。
+    pub fn history_text(&self, end: u64) -> String {
+        self.records
+            .values()
+            .flat_map(|rows| rows.iter())
+            .filter(|r| r.chapter <= end)
+            .map(|r| format!("{} {} {}", r.name, r.aliases.join(" "), r.note))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn text(&self, segment: &SummarySegment) -> String {
         self.items(segment)
             .map(|s| format!("[Ch. {}-{}] {}", s.start, s.end, s.text))

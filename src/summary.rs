@@ -809,9 +809,9 @@ fn name_groups(latest: BTreeMap<&str, &EntityRecord>, slices: &str) -> Vec<NameG
                 };
                 // 歷時稱號防誤併：aliases 混有字形變體與歷時稱號、
                 // 組織舊名，改名前後都正確，只看編輯距離會把舊稱
-                // 收斂成新稱改壞事實。變體在段內素材出現次數達選定
+                // 收斂成新稱改壞事實。變體在段內素材與 index 歷史紀錄出現次數達選定
                 // 寫法三成以上且量級相近（不超過選定寫法三倍）時，
-                // 視為獨立稱號不統一。選定寫法在段內缺席而變體有
+                // 視為獨立稱號不統一。選定寫法在證據中缺席而變體有
                 // 出現時同樣保護，段內只用舊稱是時序正確的寫法。
                 // 少數異體（低於三成）照舊收斂。變體壓倒性高頻
                 // （超過三倍）是暱稱通稱，仍收斂到 canonical 正式名，
@@ -1000,7 +1000,10 @@ fn term_groups(content: &str, slices: &str) -> Vec<NameGroup> {
 /// 摘要專名統一的全部變體組，實體譯名加術語異體。
 fn groups_for(content: &str, evidence: &Evidence, segment: &SummarySegment) -> Vec<NameGroup> {
     let slices = evidence.text(segment);
-    let mut groups = name_groups(evidence.visible(segment.end), &slices);
+    // 頻率證據含 index 歷史紀錄，切片骨架簡稱化會讓全稱與
+    // 歷時稱號在段內素材次數為零，只看段內會誤併。
+    let frequency = format!("{slices}\n{}", evidence.history_text(segment.end));
+    let mut groups = name_groups(evidence.visible(segment.end), &frequency);
     groups.extend(term_groups(content, &slices));
     groups
 }
