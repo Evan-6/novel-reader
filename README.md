@@ -51,10 +51,12 @@ novel-reader verify 1 --repair --publish
 L1 驗收後可產摘要，逐段依可用素材量封頂。
 
 ```bash
-novel-reader orchestrate
-# 摘要尾段由狀態機調度，照輸出 executor 派子代理或跑程式命令
-# plan、material、assemble、check 由程式執行，draft、review、respond、recheck 派子代理
-# 每步完成後再呼叫 orchestrate 取下一步，不自行跳步，狀態落盤 staging/summary_flow.json
+novel-reader orchestrate drive
+# 摘要尾段調度閉環：drive 連續執行 plan、material、assemble、check 等程式步驟
+# 到 draft、review、respond、recheck 等派工步驟才停下輸出 brief，照 brief 派子代理
+# 每收到子代理回報就再跑 drive，不手動判斷或手跑程式步驟，狀態落盤 staging/summary_flow.json
+novel-reader orchestrate status
+# 機械可讀的目前步驟、停留秒數與停滯判定，外部看門狗定時查，wake 為真叫醒調度者續跑 drive
 ```
 
 ### 如何讀字數計畫

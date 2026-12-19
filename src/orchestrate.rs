@@ -8,6 +8,13 @@
 //! 重啟或換人後呼叫 orchestrate 即可由磁碟重建下一步。舊書
 //! 目錄無狀態檔時由既有產物推斷。協調者只派工，流程以
 //! orchestrate 輸出為準，不自行跳步或補流程。
+//!
+//! 調度閉環：`orchestrate drive` 連續執行所有程式步驟（plan、
+//! material、assemble、check），直到需要派子代理才停下輸出
+//! 派工 brief。調度者每收到子代理回報就跑 drive，不手動判斷
+//! 或手跑程式步驟。`orchestrate status` 輸出機械可判定的停滯
+//! 狀態，外部看門狗定時查 status，wake 為真時叫醒調度者續跑
+//! drive。框架只提供 status 與 drive，看門狗由調度環境實作。
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -311,11 +318,27 @@ impl SummaryStep {
     }
 }
 
+/// 單一步驟的起訖紀錄。started_at 是該步變得可執行的時刻
+/// （前置產物落盤時間），completed_at 是本步產物落盤時間，
+/// digest 是產物雜湊。皆為 Unix 秒，0 表示舊狀態檔無紀錄。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StepRecord {
+    step: String,
+    #[serde(default)]
+    started_at: i64,
+    #[serde(default)]
+    completed_at: i64,
+    #[serde(default)]
+    digest: String,
+}
+
 /// 落盤的流程狀態。step 是下一步待做步驟，plan_digest 鎖定
 /// 本輪 plan，plan 變更即重置。fresh 表示本輪產物須新於
 /// plan，舊輪殘留檔案不算完成。locked_ok 表示連載追加時
 /// 未標 rewrite 的舊分段可沿用。check_digest 記錄 check
 /// 通過當下的交付摘要雜湊，摘要被改動即失效重驗。
+/// step_started_at 供停滯判定，history 記錄每步起訖與產物
+/// digest。舊版狀態檔缺時間欄位時以產物 mtime 補齊推斷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SummaryFlow {
     #[serde(default = "flow_version")]
@@ -329,25 +352,43 @@ struct SummaryFlow {
     fresh: bool,
     #[serde(default)]
     locked_ok: bool,
+    #[serde(default)]
+    step_started_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    history: Vec<StepRecord>,
 }
 
 fn flow_version() -> u32 {
     1
 }
 
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl SummaryFlow {
     fn new(step: SummaryStep) -> SummaryFlow {
         SummaryFlow {
-            version: 1,
+            version: 2,
             step: step.name().to_string(),
             plan_digest: String::new(),
             check_digest: String::new(),
             fresh: false,
             locked_ok: false,
+            step_started_at: 0,
+            updated_at: 0,
+            history: Vec::new(),
         }
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&mut self) -> Result<()> {
+        self.version = 2;
+        self.updated_at = now_unix();
         schema::write(SUMMARY_FLOW, &schema::dump_typed(self))
     }
 }
@@ -368,6 +409,60 @@ fn mtime(path: &str) -> Option<SystemTime> {
 
 fn nonempty(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn mtime_unix(path: &str) -> i64 {
+    mtime(path)
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 每步的產物路徑，供 digest 與完成時間判定。
+fn artifact_paths(step: SummaryStep, ev: &SummaryEvidence) -> Vec<String> {
+    match step {
+        SummaryStep::Plan => vec![summary::PLAN.to_string()],
+        SummaryStep::Material => ev
+            .plan
+            .as_ref()
+            .map(|p| segment_files(p, MATERIAL_DIR))
+            .unwrap_or_default(),
+        SummaryStep::Draft => ev
+            .plan
+            .as_ref()
+            .map(|p| segment_files(p, SEGMENTS_DIR))
+            .unwrap_or_default(),
+        SummaryStep::ReviewPoints => vec![REVIEW_POINTS.to_string()],
+        SummaryStep::WriterResponse => vec![WRITER_RESPONSE.to_string()],
+        SummaryStep::Recheck | SummaryStep::Credential => {
+            vec![summary::REVIEW_CREDENTIAL.to_string()]
+        }
+        SummaryStep::Assemble | SummaryStep::Check | SummaryStep::Done => {
+            vec![summary::SUMMARY.to_string()]
+        }
+    }
+}
+
+/// 產物落盤時間，取全部產物中最晚者。缺產物回 0。
+fn artifact_completed_at(step: SummaryStep, ev: &SummaryEvidence) -> i64 {
+    artifact_paths(step, ev)
+        .iter()
+        .map(|p| mtime_unix(p))
+        .max()
+        .unwrap_or(0)
+}
+
+/// 產物 digest，多檔時雜湊各檔 digest 的串接。
+fn artifact_digest(step: SummaryStep, ev: &SummaryEvidence) -> String {
+    let joined: String = artifact_paths(step, ev)
+        .iter()
+        .map(|p| file_digest(p))
+        .collect();
+    if joined.is_empty() {
+        String::new()
+    } else {
+        schema::digest(joined.as_bytes())
+    }
 }
 
 /// 磁碟證據快照。每步完成與否只看產物，不看協調者自報。
@@ -529,7 +624,8 @@ fn summary_flow_state() -> Result<(SummaryStep, SummaryFlow, SummaryEvidence)> {
     if flow.plan_digest.is_empty() {
         flow.plan_digest = ev.plan_digest.clone();
     }
-    let mut step = SummaryStep::from_name(&flow.step).unwrap_or(SummaryStep::Plan);
+    let recorded_step = SummaryStep::from_name(&flow.step).unwrap_or(SummaryStep::Plan);
+    let mut step = recorded_step;
     // 防跳步：記錄步驟之前有產物缺失，退回最早缺漏步。
     // 新鮮度只在推進時檢查，退回判定看產物存在即可，
     // 寫手修訂使分段新於修訂點不構成退回理由。
@@ -546,9 +642,39 @@ fn summary_flow_state() -> Result<(SummaryStep, SummaryFlow, SummaryEvidence)> {
             break;
         }
     }
-    // 推進：證據齊全的步驟自動越過。
+    // 推進：證據齊全的步驟自動越過，逐歩記錄起訖與 digest。
+    // 下一步的開始時間取前置產物落盤時刻，不取觀察時刻，
+    // 調度者漏接回報期間的停留才會被 status 量到。
+    let mut entered_at = if step < recorded_step {
+        // 產物缺失退回，停留自觀察時刻重新起算。
+        now_unix()
+    } else if flow.step_started_at > 0 {
+        flow.step_started_at
+    } else if step > SummaryStep::Plan {
+        // 舊狀態檔無時間紀錄，以前置產物落盤時刻推斷。
+        let prev = SummaryStep::ALL[SummaryStep::ALL.iter().position(|s| *s == step).unwrap() - 1];
+        artifact_completed_at(prev, &ev)
+    } else {
+        now_unix()
+    };
     while step != SummaryStep::Done && ev.complete(step, &flow) {
+        let completed_at = artifact_completed_at(step, &ev);
+        flow.history.retain(|r| r.step != step.name());
+        flow.history.push(StepRecord {
+            step: step.name().to_string(),
+            started_at: entered_at,
+            completed_at,
+            digest: artifact_digest(step, &ev),
+        });
+        entered_at = if completed_at > 0 {
+            completed_at
+        } else {
+            now_unix()
+        };
         step = step.next();
+    }
+    if step != recorded_step || flow.step_started_at == 0 {
+        flow.step_started_at = entered_at;
     }
     flow.step = step.name().to_string();
     flow.save()?;
@@ -568,7 +694,21 @@ pub fn record_summary_plan() -> Result<()> {
         .is_some_and(|f| !f.plan_digest.is_empty() && f.plan_digest != digest);
     let mut flow = prior.unwrap_or_else(|| SummaryFlow::new(SummaryStep::Material));
     if changed || flow.step == SummaryStep::Plan.name() {
+        // plan 完成直接記入 history，狀態機不需再觀察 plan 步。
+        let completed_at = mtime_unix(summary::PLAN);
+        flow.history.retain(|r| r.step != SummaryStep::Plan.name());
+        flow.history.push(StepRecord {
+            step: SummaryStep::Plan.name().to_string(),
+            started_at: if flow.step_started_at > 0 {
+                flow.step_started_at
+            } else {
+                completed_at
+            },
+            completed_at,
+            digest: digest.clone(),
+        });
         flow.step = SummaryStep::Material.name().to_string();
+        flow.step_started_at = completed_at;
         flow.fresh = true;
         flow.locked_ok = locked_ok;
         flow.check_digest.clear();
@@ -613,7 +753,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             json!([format!("{MATERIAL_DIR}/"), "prompts/summary.md"]),
             json!([format!("{SEGMENTS_DIR}/")]),
             json!([]),
-            "派一名摘要寫手子代理。只讀分段素材包與 prompts/summary.md，逐段寫入 staging/summary_segments/segment_NNN.md，每句句末章號引註。寫手不讀原文、切片與 index。完成後調度者再呼叫 orchestrate，不自行決定下一步。",
+            "派一名摘要寫手子代理。只讀分段素材包與 prompts/summary.md，逐段寫入 staging/summary_segments/segment_NNN.md，每句句末章號引註。寫手不讀原文、切片與 index。完成後調度者再跑 orchestrate drive，不自行決定下一步。",
         ),
         SummaryStep::ReviewPoints => action(
             "summary review",
@@ -625,7 +765,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             ]),
             json!([REVIEW_POINTS]),
             json!([]),
-            "派一名獨立審核子代理，必須與寫手不同。只讀分段檔、素材包與 prompts/summary_review.md，結構化修訂點寫入 staging/summary_review_points.md，不直接改分段檔。電報腔列修訂點要求整段重排。無修訂點也須落檔明寫。完成後再呼叫 orchestrate。",
+            "派一名獨立審核子代理，必須與寫手不同。只讀分段檔、素材包與 prompts/summary_review.md，結構化修訂點寫入 staging/summary_review_points.md，不直接改分段檔。電報腔列修訂點要求整段重排。無修訂點也須落檔明寫。完成後調度者再跑 orchestrate drive。",
         ),
         SummaryStep::WriterResponse => action(
             "summary respond",
@@ -637,7 +777,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             ]),
             json!([format!("{SEGMENTS_DIR}/"), WRITER_RESPONSE]),
             json!([]),
-            "派原寫手子代理逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。逐點處置寫入 staging/summary_writer_response.md。完成後再呼叫 orchestrate。",
+            "派原寫手子代理逐點接受或以素材證據反駁，接受者整段重排修訂分段檔，禁止段內插補。逐點處置寫入 staging/summary_writer_response.md。完成後調度者再跑 orchestrate drive。",
         ),
         SummaryStep::Recheck => action(
             "summary recheck",
@@ -651,7 +791,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             ]),
             json!([summary::REVIEW_CREDENTIAL]),
             json!([]),
-            "派原獨立審核子代理複核修訂是否落實，分歧依素材證據裁決。定案後落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填。完成後再呼叫 orchestrate。",
+            "派原獨立審核子代理複核修訂是否落實，分歧依素材證據裁決。定案後落檔 staging/summary_review.md 憑證，含審核者獨立聲明、定案狀態定案、獨立審核意見、L1 衝突與定案說明，格式見 SPEC 第 6 節。憑證不得由寫手自填。完成後調度者再跑 orchestrate drive。",
         ),
         SummaryStep::Credential => action(
             "summary credential",
@@ -660,7 +800,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
             json!([summary::REVIEW_CREDENTIAL]),
             json!([]),
             &format!(
-                "派獨立審核子代理修正憑證。現行憑證不合格：{}。修正後再呼叫 orchestrate，憑證未合格前 assemble 照舊被程式擋下。",
+                "派獨立審核子代理修正憑證。現行憑證不合格：{}。修正後調度者再跑 orchestrate drive，憑證未合格前 assemble 照舊被程式擋下。",
                 ev.credential_issues.join("；")
             ),
         ),
@@ -688,7 +828,7 @@ fn summary_action(step: SummaryStep, ev: &SummaryEvidence, failed: Option<&str>)
                         "novel-reader summary check"
                     ]),
                     &format!(
-                        "派寫手子代理依 check 錯誤整段重排修訂分段檔，錯誤如下：{failed}。修完依序重跑 assemble 與 check，再呼叫 orchestrate。"
+                        "派寫手子代理依 check 錯誤整段重排修訂分段檔，錯誤如下：{failed}。修完調度者再跑 orchestrate drive，assemble 與 check 由程式連續執行。"
                     ),
                 )
             } else {
@@ -735,6 +875,192 @@ fn summary_next(failed: Option<&str>) -> Result<Option<Value>> {
         return Ok(None);
     }
     Ok(Some(summary_action(step, &ev, failed)))
+}
+
+/// 停滯門檻（秒）。程式步驟在 drive 內即時執行，停留超過
+/// 門檻表示調度者未跑 drive。派工步驟停留超過門檻表示
+/// 子代理未派、已死或異常緩慢，看門狗叫醒調度者確認。
+/// 門檻寫死在框架並記入 SPEC，不隨 preset 變動。
+const STALL_PROGRAM_SECONDS: i64 = 300;
+const STALL_DISPATCH_SECONDS: i64 = 1800;
+
+fn stall_threshold(executor: &str) -> i64 {
+    match executor {
+        "program" => STALL_PROGRAM_SECONDS,
+        "subagent" => STALL_DISPATCH_SECONDS,
+        _ => 0,
+    }
+}
+
+/// drive 連續執行程式步驟，直到需要派子代理、完成或錯誤才停。
+/// 輸出最後一個 JSON 物件，含 executed 已執行步驟與 next 下一
+/// 動作。程式步驟的人類可讀輸出印在 JSON 之前。調度協議：
+/// 每收到子代理回報就跑 drive，next.executor 為 subagent 就
+/// 照 brief 派工，為 none 或後續階段動作就照該動作處理，
+/// 不手動判斷或手跑 plan、material、assemble、check。
+pub fn drive(cfg: &ResolvedConfig, failed: Option<&str>) -> Result<i32> {
+    let mut executed: Vec<String> = Vec::new();
+    let mut last_step = String::new();
+    let (next, ok) = loop {
+        let current = decide(cfg, failed)?;
+        let name = current["action"].as_str().unwrap_or_default().to_string();
+        let step = current["params"]["step"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        // 同一步驟執行後證據未推進，停下交調度者查明，不空轉。
+        if !step.is_empty() && step == last_step && executed.contains(&step) {
+            break (
+                action(
+                    "blocked",
+                    json!({"step": step}),
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                    "程式步驟執行後狀態未推進，產物證據未成立，請查明後再跑 drive。",
+                ),
+                false,
+            );
+        }
+        let result: Result<i32> = match name.as_str() {
+            "summary plan" => summary::plan(cfg).and_then(|_| {
+                record_summary_plan()?;
+                Ok(0)
+            }),
+            "summary material" => summary::material(cfg, summary::PLAN, MATERIAL_DIR),
+            "summary assemble" => {
+                summary::assemble(cfg, summary::PLAN, SEGMENTS_DIR, summary::SUMMARY)
+            }
+            "summary check" => {
+                let status = summary::check_summary(cfg, summary::SUMMARY, summary::PLAN)?;
+                if status == 0 {
+                    record_summary_check()?;
+                }
+                Ok(status)
+            }
+            _ => break (current, true),
+        };
+        match result {
+            Ok(0) => {
+                executed.push(step.clone());
+                last_step = step;
+            }
+            Ok(status) => {
+                // check 不合格等非零狀態，錯誤已印在上方。
+                // 下一步是派寫手修訂，brief 指向本次輸出。
+                let repair = summary_action(
+                    SummaryStep::Check,
+                    &gather_evidence(),
+                    Some("check 不合格，錯誤明細見本次 drive 輸出 JSON 之前的 check 報告"),
+                );
+                let _ = status;
+                break (repair, false);
+            }
+            Err(err) => {
+                break (
+                    action(
+                        "blocked",
+                        json!({"step": step, "error": format!("{err:#}")}),
+                        json!([]),
+                        json!([]),
+                        json!([]),
+                        "程式步驟執行失敗，錯誤見 params.error。查明修正後再跑 drive，不手改交付版。",
+                    ),
+                    false,
+                );
+            }
+        }
+        if executed.len() > SummaryStep::ALL.len() {
+            break (
+                action(
+                    "blocked",
+                    json!({}),
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                    "drive 推進次數異常，停下查明狀態檔與產物。",
+                ),
+                false,
+            );
+        }
+    };
+    let output = json!({
+        "executed": executed,
+        "ok": ok,
+        "next": next,
+    });
+    print!("{}", schema::dump(&output));
+    Ok(if ok { 0 } else { 1 })
+}
+
+/// 機械可判定的調度狀態，供外部看門狗定時查。wake 為真表示
+/// 停留逾門檻且下一步可執行，看門狗叫醒調度者續跑 drive；
+/// 派工步驟 wake 時調度者先確認子代理是否仍在跑，未派或已死
+/// 才重新派工。status 只推進狀態檔紀錄，不執行程式步驟、
+/// 不派工。
+pub fn status(cfg: &ResolvedConfig) -> Result<Value> {
+    let _ = cfg;
+    let progress = schema::current()?;
+    let manifest = schema::load_manifest()?;
+    let l1_done = manifest
+        .batches
+        .iter()
+        .all(|b| progress.l1_status(b.id) == Some(BatchStatus::Verified));
+    let now = now_unix();
+    let output = if !l1_done {
+        // L1 階段以 progress.json 落盤時間量停留。
+        let dwell = now - mtime_unix("progress.json");
+        let stalled = dwell > STALL_DISPATCH_SECONDS;
+        json!({
+            "phase": "l1",
+            "step": Value::Null,
+            "action": "L1 read",
+            "executor": "subagent",
+            "next_kind": "dispatch",
+            "step_started_at": mtime_unix("progress.json"),
+            "dwell_seconds": dwell,
+            "stall_threshold_seconds": STALL_DISPATCH_SECONDS,
+            "stalled": stalled,
+            "wake": stalled,
+            "history": [],
+        })
+    } else {
+        let (step, flow, ev) = summary_flow_state()?;
+        let action = summary_action(step, &ev, None);
+        let executor = action["executor"].as_str().unwrap_or_default();
+        let threshold = stall_threshold(executor);
+        let dwell = if flow.step_started_at > 0 {
+            now - flow.step_started_at
+        } else {
+            0
+        };
+        let stalled = threshold > 0 && dwell > threshold;
+        json!({
+            "phase": if step == SummaryStep::Done { "post_summary" } else { "summary" },
+            "step": step.name(),
+            "action": action["action"],
+            "executor": executor,
+            "next_kind": match executor {
+                "program" => "program",
+                "subagent" => "dispatch",
+                _ => "none",
+            },
+            "step_started_at": flow.step_started_at,
+            "dwell_seconds": dwell,
+            "stall_threshold_seconds": threshold,
+            "stalled": stalled,
+            "wake": stalled,
+            "brief": action["brief"],
+            "history": flow.history.iter().map(|r| json!({
+                "step": r.step,
+                "started_at": r.started_at,
+                "completed_at": r.completed_at,
+                "digest": r.digest,
+            })).collect::<Vec<_>>(),
+        })
+    };
+    print!("{}", schema::dump(&output));
+    Ok(output)
 }
 
 #[cfg(test)]

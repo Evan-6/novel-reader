@@ -118,11 +118,14 @@ enum Command {
         #[command(subcommand)]
         command: StagesCommand,
     },
-    /// 調度狀態機，輸出下一個動作與子代理 brief
+    /// 調度狀態機。無子命令輸出下一個動作，drive 連續執行
+    /// 程式步驟直到需要派工，status 輸出停滯判定供看門狗查
     Orchestrate {
-        /// 上一輪 verify 失敗訊息，傳回後下一步為修復
+        /// 上一輪 verify 或 check 失敗訊息，傳回後下一步為修復
         #[arg(long)]
         failed: Option<String>,
+        #[command(subcommand)]
+        command: Option<OrchestrateCommand>,
     },
     /// 分段劇情摘要規劃、組裝與檢查
     Summary {
@@ -145,6 +148,15 @@ enum Command {
     },
     /// 套用未完成的發布交易並刪除交易檔
     Recover,
+}
+
+#[derive(Subcommand)]
+enum OrchestrateCommand {
+    /// 連續執行程式步驟（plan、material、assemble、check），
+    /// 直到需要派子代理才停下輸出派工 brief
+    Drive,
+    /// 輸出目前步驟、停留秒數與停滯判定，機械可讀供看門狗查
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -448,11 +460,21 @@ fn run(cli: Cli) -> Result<i32> {
             };
             stages::run(&cfg, name, arg)?;
         }
-        Command::Orchestrate { failed } => {
+        Command::Orchestrate { failed, command } => {
             for note in prompts::install()? {
                 eprintln!("{note}");
             }
-            orchestrate::next_action(&cfg, failed.as_deref())?;
+            match command {
+                Some(OrchestrateCommand::Drive) => {
+                    return orchestrate::drive(&cfg, failed.as_deref());
+                }
+                Some(OrchestrateCommand::Status) => {
+                    orchestrate::status(&cfg)?;
+                }
+                None => {
+                    orchestrate::next_action(&cfg, failed.as_deref())?;
+                }
+            }
         }
         Command::Summary { command } => match command {
             SummaryCommand::Plan => {

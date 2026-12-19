@@ -1046,3 +1046,141 @@ fn summary_flow_state_machine() {
     let out = run_ok(book, &["orchestrate"]);
     assert!(!out.contains("summary"), "{out}");
 }
+
+#[test]
+fn orchestrate_drive_and_status() {
+    let dir = fixture_book();
+    let book = dir.path();
+    run_ok(
+        book,
+        &[
+            "--hanzi-per-segment",
+            "120",
+            "--words-per-segment",
+            "500",
+            "--skeleton-divisor",
+            "0.3",
+            "--material-ratio",
+            "0.9",
+            "preprocess",
+            "raw/a.txt",
+            "--limit",
+            "20",
+        ],
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(book.join("state/manifest.json")).unwrap())
+            .unwrap();
+    let b1 = &manifest["batches"][0];
+    stage_batch(
+        book,
+        1,
+        b1["start"].as_u64().unwrap() as usize,
+        b1["end"].as_u64().unwrap() as usize,
+    );
+    run_ok(book, &["verify", "1", "--fix", "--publish"]);
+
+    // drive 連續執行 plan 與 material 兩個程式步驟，
+    // 到 draft 派工步驟停下，不需調度者手跑。
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"executed\""), "{out}");
+    assert!(out.contains("\"plan\""), "{out}");
+    assert!(out.contains("\"material\""), "{out}");
+    assert!(out.contains("\"action\": \"summary draft\""), "{out}");
+    assert!(out.contains("\"executor\": \"subagent\""), "{out}");
+    assert!(book.join("staging/summary_plan.json").exists());
+
+    // status 機械判定：draft 派工步驟、未停滯、history 有
+    // plan 與 material 的起訖與 digest。
+    let out = run_ok(book, &["orchestrate", "status"]);
+    let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["phase"], "summary");
+    assert_eq!(status["step"], "draft");
+    assert_eq!(status["next_kind"], "dispatch");
+    assert_eq!(status["stalled"], false);
+    assert_eq!(status["wake"], false);
+    assert_eq!(status["stall_threshold_seconds"], 1800);
+    let history = status["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(
+        history
+            .iter()
+            .all(|r| r["completed_at"].as_i64().unwrap() > 0)
+    );
+    assert!(
+        history
+            .iter()
+            .all(|r| !r["digest"].as_str().unwrap().is_empty())
+    );
+
+    // 產物缺失不跳步：分段檔未交，drive 仍停在 draft，
+    // 不執行任何程式步驟。
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"action\": \"summary draft\""), "{out}");
+    assert!(!book.join("accepted/summary.md").exists());
+
+    // 模擬停滯：把 step_started_at 改到一小時前，status 判定
+    // stalled 與 wake，看門狗可機械判斷。
+    let flow_path = book.join("staging/summary_flow.json");
+    let mut flow: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&flow_path).unwrap()).unwrap();
+    let started = flow["step_started_at"].as_i64().unwrap();
+    flow["step_started_at"] = serde_json::json!(started - 3600);
+    std::fs::write(&flow_path, serde_json::to_string(&flow).unwrap()).unwrap();
+    let out = run_ok(book, &["orchestrate", "status"]);
+    let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["stalled"], true);
+    assert_eq!(status["wake"], true);
+    assert!(status["dwell_seconds"].as_i64().unwrap() >= 3600);
+
+    // 交齊分段、修訂點、回應、憑證後，drive 連續執行
+    // assemble 與 check 直到摘要完成。
+    let plan: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(book.join("staging/summary_plan.json")).unwrap(),
+    )
+    .unwrap();
+    for segment in plan["segments"].as_array().unwrap() {
+        let n = segment["segment"].as_u64().unwrap();
+        let start = segment["start"].as_u64().unwrap();
+        let words = segment["target_words"].as_u64().unwrap() as usize;
+        write(
+            &book.join(format!("staging/summary_segments/segment_{n:03}.md")),
+            &format!("{}（Ch. {start}）。\n", "字".repeat(words)),
+        );
+    }
+    write(
+        &book.join("staging/summary_review_points.md"),
+        "# 修訂點\n無修訂點。\n",
+    );
+    write(
+        &book.join("staging/summary_writer_response.md"),
+        "# 回應\n無修訂點，無須修訂。\n",
+    );
+    write(
+        &book.join("staging/summary_review.md"),
+        "# 摘要獨立審核憑證\n- 審核者：獨立審核子代理（非寫手）\n- 定案狀態：定案\n## 獨立審核意見\n逐段複核完成，無修訂點。\n## L1 衝突\n無\n## 定案說明\n辯論共識無修訂，待 assemble 與 check。\n",
+    );
+    let out = run_ok(book, &["orchestrate", "drive"]);
+    assert!(out.contains("\"assemble\""), "{out}");
+    assert!(out.contains("\"check\""), "{out}");
+    assert!(book.join("accepted/summary.md").exists());
+    let out = run_ok(book, &["orchestrate", "status"]);
+    let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["phase"], "post_summary");
+    assert_eq!(status["step"], "done");
+    assert_eq!(status["wake"], false);
+
+    // 舊版狀態檔相容：只留 version 1 欄位，status 仍可判定，
+    // 時間以產物 mtime 推斷不報錯。check_digest 缺失退回
+    // check 重驗，不假裝完成。
+    std::fs::write(
+        &flow_path,
+        "{\"version\":1,\"step\":\"done\",\"plan_digest\":\"\",\"check_digest\":\"\",\"fresh\":false,\"locked_ok\":false}",
+    )
+    .unwrap();
+    let out = run_ok(book, &["orchestrate", "status"]);
+    let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["step"], "check");
+    assert_eq!(status["next_kind"], "program");
+    assert_eq!(status["stalled"], false);
+}
